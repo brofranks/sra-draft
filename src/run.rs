@@ -1336,3 +1336,125 @@ impl Mode for Collect {
         result
     }
 }
+
+/// Fixed binary benchmark over retained, explicitly keyed source roots.
+pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool>(
+    r: &IndexRoot, s: &IndexRoot,
+) -> u64 {
+    use crate::backend::Algebra;
+    #[derive(Clone, Copy)]
+    enum V { Point(u64, Option<Function>), Set(Function, bool) }
+    impl V {
+        fn release(self, a: &dyn Algebra) {
+            if let V::Set(f,true) = self { a.dec_ref(f); }
+        }
+    }
+    enum Cursor<'a> {
+        One(Option<(Residual<'a>, V)>),
+        Keys(Residual<'a>, crate::index::Scan<'a>),
+        Classes(Residual<'a>),
+    }
+    fn cursor<'a,const KEYS:bool>(
+        root:Residual<'a>, id:AlgebraId, input:V, hit:Option<Option<Residual<'a>>>, slot:&mut Refine
+    )->Cursor<'a>{
+        match input {
+            V::Point(k,_) => Cursor::One(hit.unwrap_or_else(||root.seek(id,k)).map(|child|(child,input))),
+            V::Set(f,_) => {
+                if !KEYS && f.is_t() && let Some((p,child))=root.group(id) {
+                    return Cursor::One(Some((child,V::Set(p,false))));
+                }
+                if let Some(scan)=root.points(KEYS,f.is_t()) { return Cursor::Keys(root,scan); }
+                root.refine(id,f,slot);
+                Cursor::Classes(root)
+            }
+        }
+    }
+    impl<'a> Cursor<'a>{
+        fn take(&mut self, id:AlgebraId, a:&dyn Algebra, slot:&mut Refine, dead:bool)->Option<(Residual<'a>,V)>{
+            match self {
+                Self::One(one)=>one.take(),
+                Self::Keys(root,scan)=>scan.next(*root).map(|(k,c)|(c,V::Point(k,root.singleton(scan.len,id)))),
+                Self::Classes(root)=>{
+                    let c=root.next(a,slot)?;
+                    let v=if dead { V::Set(Function::TRUE,false) }
+                    else if let Some(k)=slot.point { V::Point(k,a.alias(slot)) }
+                    else if let Some(f)=a.alias(slot) { V::Set(f,false) }
+                    else { V::Set(a.cell(slot),true) };
+                    Some((c,v))
+                }
+            }
+        }
+    }
+    let cx=r.index().context();
+    let id=r.index().algebra(0).namespace();
+    let a=cx.resolve(id);
+    let full=V::Set(Function::TRUE,false);
+    let mut slots:[Refine;4]=Default::default();
+    let mut n=0u64;
+    let mut emit=|| { std::hint::black_box((&[0usize][..], &[2usize][..])); n+=1; };
+    let (rr,_)=r.open_point(None);
+    if !FRAMES {
+        let mut xs=cursor::<KEYS>(rr,id,full,None,&mut slots[0]);
+        while let Some((ry,x))=xs.take(id,a,&mut slots[0],false) {
+            let mut ys=cursor::<KEYS>(ry,id,full,None,&mut slots[1]);
+            while let Some((_,y))=ys.take(id,a,&mut slots[1],false) {
+                let (sr,hit)=s.open_point(match y { V::Point(k,_)=>Some(k), _=>None });
+                let mut js=cursor::<KEYS>(sr,id,y,hit,&mut slots[2]);
+                while let Some((sz,_))=js.take(id,a,&mut slots[2],true) {
+                    let mut zs=cursor::<KEYS>(sz,id,full,None,&mut slots[3]);
+                    while let Some((_,z))=zs.take(id,a,&mut slots[3],false) { emit(); z.release(a); }
+                }
+                y.release(a);
+            }
+            x.release(a);
+        }
+        return n;
+    }
+    struct Frame<'a> { cursor:Cursor<'a>, path:Option<(V,usize)> }
+    let mut stack=vec![Frame{cursor:cursor::<KEYS>(rr,id,full,None,&mut slots[0]),path:None}];
+    let mut eval=Run::new(cx,&[Slot{algebra:id,read:true,fixed:true};3]);
+    // At R entry the continuation already accounts for the S join read.
+    if CELLS { for c in [1,1,0] { eval.push_read(c); } }
+    while !stack.is_empty(){
+        let l=stack.len()-1;
+        let cell=[0,1,1,2][l];
+        let frame=stack.last_mut().unwrap();
+        if let Some((old,mark))=frame.path.take(){
+            if l==1 && CELLS { eval.pop_reads(2); }
+            if CELLS { eval.push_read(cell); eval.restore(mark); }
+            else { old.release(a); }
+        }
+        let Some((child,v))=frame.cursor.take(id,a,&mut slots[l],l==2) else {stack.pop();continue};
+        let mark=eval.undo.len();
+        if CELLS {
+            if l!=2 {
+                let source=if l<2 {r} else {s};
+                let (value,borrowed)=match v{
+                    V::Point(k,Some(f))=>(Value::Known(k,f),true),
+                    V::Point(k,None)=>(Value::Point(k,OnceLock::new()),false),
+                    V::Set(f,owned)=>(Value::Fn(f),!owned)
+                };
+                if borrowed && !eval.sources.contains(source){eval.sources.push(source.clone());}
+                eval.assign(cell,value,borrowed,usize::MAX);
+            }
+            eval.pop_reads(1);
+        }
+        frame.path=Some((v,mark));
+        let new=match l {
+            0=>cursor::<KEYS>(child,id,full,None,&mut slots[1]),
+            1=>{
+                if CELLS { eval.push_read(2); eval.push_read(1); }
+                let y=if CELLS { match eval.cells[1].value {
+                    Value::Known(k,f)=>V::Point(k,Some(f)),Value::Point(k,_)=>V::Point(k,None),
+                    Value::Fn(f)=>V::Set(f,false)
+                }}else{v};
+                let (sr,hit)=s.open_point(match y{V::Point(k,_)=>Some(k),_=>None});
+                cursor::<KEYS>(sr,id,y,hit,&mut slots[2])
+            }
+            2=>cursor::<KEYS>(child,id,full,None,&mut slots[3]),
+            _=>{emit();continue}
+        };
+        stack.push(Frame{cursor:new,path:None});
+    }
+    n
+}

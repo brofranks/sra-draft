@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use super::{AlgebraId, Context, Predicate};
 use crate::backend::{Algebra, BoolOp, Function, Refine};
-use crate::index_store::{Ground, Id, Node, Store};
+use crate::index_store::{Ground, Node, Store};
+pub use crate::index_store::{GroundView, Id};
 use crate::util::count::Count;
 use crate::util::dag::Idx;
 
@@ -251,6 +252,14 @@ pub struct IndexRoot {
 }
 
 impl IndexRoot {
+    pub fn ground_view(&self, held: bool) -> GroundView<'_> {
+        self.index.store.ground_view(held)
+    }
+    pub fn ground_id(&self) -> Id {
+        self.id
+    }
+
+
     /// The physical index interpreting this root.
     #[inline(always)]
     pub fn index(&self) -> &Index {

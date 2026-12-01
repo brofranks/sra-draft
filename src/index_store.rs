@@ -883,3 +883,75 @@ impl Drop for Store {
         batches.release();
     }
 }
+
+/// Read-only access to the walker's actual keyed node data in the hand-loop control.
+pub struct GroundView<'a> {
+    store: &'a Store,
+    guard: Option<Read<'a, State>>,
+}
+impl Store {
+    pub fn ground_view(&self, held: bool) -> GroundView<'_> {
+        GroundView {
+            store: self,
+            guard: held.then(|| self.read()),
+        }
+    }
+}
+impl GroundView<'_> {
+    #[inline(always)]
+    fn read<T>(&self, id: Id, then: impl FnOnce(&Ground) -> T) -> T {
+        let unheld;
+        let state = if let Some(g) = &self.guard {
+            &**g
+        } else {
+            unheld = self.store.read();
+            &*unheld
+        };
+        then(
+            state
+                .node(id)
+                .ground
+                .get()
+                .expect("hand loop requires explicit ground nodes"),
+        )
+    }
+    /// Resolves a ground map once for a read-only consumer.
+    pub fn with_keys<T>(
+        &self,
+        id: Id,
+        then: impl FnOnce(&ahash::AHashMap<u64, Child>) -> T,
+    ) -> T {
+        self.read(id, |g| match g {
+            Ground::Keys(_, Some(map)) => then(map),
+            _ => panic!("expected a keyed non-leaf"),
+        })
+    }
+    /// Copies sorted driving keys and their distinct child identities.
+    pub fn keys(&self, id: Id) -> Vec<(u64, Id)> {
+        self.read(id, |g| {
+            let Ground::Keys(keys, Some(map)) = g else {
+                panic!("expected a keyed non-leaf")
+            };
+            keys.iter().map(|k| (*k, map[k].0)).collect()
+        })
+    }
+    /// Copies one leaf before a consumer can reenter the index.
+    pub fn copy(&self, id: Id, buf: &mut Vec<u64>) {
+        self.leaf(id, |keys| {
+            buf.clear();
+            buf.extend_from_slice(keys);
+        });
+    }
+    #[inline(always)]
+    pub fn seek(&self, id: Id, k: u64) -> Option<Id> {
+        self.read(id, |g| g.lookup(k).unwrap().map(|(id, _)| id))
+    }
+    /// Calls a read-only consumer under admission.
+    #[inline(always)]
+    pub fn leaf<T>(&self, id: Id, then: impl FnOnce(&[u64]) -> T) -> T {
+        self.read(id, |g| match g {
+            Ground::Leaf(keys) => then(keys),
+            _ => panic!("expected a keyed leaf"),
+        })
+    }
+}
