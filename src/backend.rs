@@ -700,6 +700,12 @@ pub trait Algebra: Send + Sync {
     /// use this store, including another refinement, before the next call.
     fn next(&self, scratch: &mut Refine, select: &mut dyn FnMut(u32) -> bool) -> Option<u32>;
 
+    /// An input root equal to the yielded cell, borrowed for as long as the
+    /// caller keeps that input live. Backends may decline this shortcut.
+    fn alias(&self, _scratch: &Refine) -> Option<Function> {
+        None
+    }
+
     /// The cell of the class most recently yielded by [`Self::next`] on
     /// `scratch`.
     ///
