@@ -584,7 +584,7 @@ fn predicate(p: &Predicate, cx: &Context, column: AlgebraId, out: &mut impl RowS
     assert!(p.context() == cx, "predicate belongs to another context");
     assert_eq!(
         p.algebra(),
-        column,
+        column.namespace(),
         "predicate uses an incompatible algebra"
     );
     let i = out.words().len();
