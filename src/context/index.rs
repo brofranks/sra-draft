@@ -230,7 +230,7 @@ impl fmt::Debug for Index {
 ///
 /// Use, clone, and drop roots outside scalar-store guards. See [`Index`].
 #[must_use = "native operations return a new index root"]
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct IndexRoot {
     index: Index,
     id: Id,
