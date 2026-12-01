@@ -457,7 +457,7 @@ impl<'a> Residual<'a> {
 
     #[inline(always)]
     fn with_ground<T>(self, f: impl FnOnce(&Ground) -> T) -> Option<T> {
-        self.index.store.with_ground(self.id, f)
+        self.index.store.with_ground(self.id, |g|f(g))
     }
 
     pub fn foreign(self, algebra: AlgebraId) -> bool {
