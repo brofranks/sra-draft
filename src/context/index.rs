@@ -364,9 +364,20 @@ impl Residual<'_> {
     /// The index read guard is released before returning, so the caller may
     /// build the child's cell and explore it before asking for the next one.
     pub fn next(self, algebra: &dyn Algebra, scratch: &mut Refine) -> Option<Self> {
+        self.advance(algebra, scratch, false)
+            .map(|(child, _)| child)
+    }
+
+    /// One selected child and a cell reference retained during selection.
+    pub fn advance(
+        self,
+        algebra: &dyn Algebra,
+        scratch: &mut Refine,
+        retain: bool,
+    ) -> Option<(Self, Option<Function>)> {
         scratch.point = None;
-        let i = algebra.next(scratch, &mut |i| i != self.node.hole)?;
-        Some(self.child(i))
+        let (i, token) = algebra.advance(scratch, &mut |i| i != self.node.hole, retain)?;
+        Some((self.child(i), token))
     }
 
     /// The selected child containing the one-word point.

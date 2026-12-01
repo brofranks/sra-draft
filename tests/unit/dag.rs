@@ -653,3 +653,30 @@ fn concurrent_failures_merge_flags_and_the_largest_edge_span() {
     assert_eq!(calls[0].flags, GROW_NODES | GROW_UNIQUE | GROW_EDGES);
     assert_eq!(calls[0].edge_len, 9);
 }
+
+#[test]
+fn nested_guard_uses_the_open_admission_while_a_writer_waits() {
+    let shared = Store::<Id>::shared(2, 2);
+    let id = pinned(&shared, 7, &[7]);
+    let outer = shared.read(());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut reason = Some(NeedGrowth::Nodes);
+            shared.retry((), |_| reason.take().map_or(Ok(()), Err));
+        });
+        while shared.requested.load(Ordering::Relaxed) == 0 {
+            thread::yield_now();
+        }
+        let nested = outer.nested();
+        assert_eq!(*nested.dag.node(id), 7);
+        assert_eq!(
+            shared.readers[super::counter_index()]
+                .0
+                .load(Ordering::Relaxed),
+            1
+        );
+        drop(nested);
+        drop(outer);
+    });
+    assert_eq!(shared.epoch(), 1);
+}
