@@ -734,6 +734,12 @@ pub trait Algebra: Send + Sync {
     ///
     /// Other operations may run between advances.
     fn members(&self, p: Function) -> Box<dyn Cursor + '_>;
+
+    /// Copies a one-word Boolean support in order when its stored runs fit
+    /// the probe budget. A backend may decline without enumerating members.
+    fn bounded_members(&self, _p: Function, _limit: usize, _out: &mut Vec<u64>) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
