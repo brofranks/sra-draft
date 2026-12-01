@@ -695,12 +695,14 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 } else {
                     let (algebra, function) = eval.root(cell);
                     let points = root.points(root.foreign(algebra), function.is_t());
+                    let dead = eval.cells[cell].reads == 1 && !mode.needs(cell);
                     let slot = if points.is_none() {
                         let slot = eval.open;
                         if slot == eval.refine.len() {
                             eval.refine.push(Refine::default());
                         }
                         eval.open += 1;
+                        eval.refine[slot].ids_only = dead;
                         root.refine(algebra, function, &mut eval.refine[slot]);
                         Some(slot)
                     } else {
@@ -715,7 +717,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         slot,
                         points,
                         mark: 0,
-                        dead: eval.cells[cell].reads == 1 && !mode.needs(cell),
+                        dead,
                     });
                 }
             }
