@@ -720,7 +720,12 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 if !incoming.is_t() && algebra.evaluate(incoming, &[k]) == 0 {
                     continue;
                 }
-                (child, Some(k), None, incoming)
+                (
+                    child,
+                    Some(k),
+                    frame.root.singleton(*end, eval.cells[frame.cell].algebra),
+                    incoming,
+                )
             } else {
                 let scratch = &mut eval.refine[frame.slot.unwrap()];
                 let Some(child) = frame.root.next(algebra, scratch) else {

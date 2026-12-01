@@ -209,6 +209,26 @@ pub enum Ground {
 }
 
 impl Ground {
+    fn keys(&self) -> &[u64] {
+        match self {
+            Self::Keys(keys, _) | Self::Leaf(keys) => keys,
+        }
+    }
+
+    fn new(keys: Box<[u64]>, last: bool, child: impl Fn(usize, u64) -> Child) -> Arc<Self> {
+        Arc::new(if LEAF && last {
+            Self::Leaf(keys)
+        } else {
+            let map = HASH.then(|| {
+                keys.iter()
+                    .enumerate()
+                    .map(|(i, &k)| (k, child(i, k)))
+                    .collect()
+            });
+            Self::Keys(keys, map)
+        })
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Keys(keys, _) | Self::Leaf(keys) => keys.len(),
@@ -441,6 +461,35 @@ impl State {
                     };
                     self.try_intern(level, &mut partition, children)?
                 };
+                // Finite operands bound the support of every binary Boolean
+                // operation here. Preserve their ground provenance on rebuilt nodes.
+                if len > 1 && layout[level as usize].2 {
+                    let result = self.node(id);
+                    let (left, right) = (self.node(key.1), self.node(key.2));
+                    if left.level == level
+                        && right.level == level
+                        && let (Some(a), Some(b)) = (left.ground.get(), right.ground.get())
+                    {
+                        result.ground.get_or_init(|| {
+                            let mut keys = a.keys().to_vec();
+                            keys.extend_from_slice(b.keys());
+                            keys.sort_unstable();
+                            keys.dedup();
+                            let mut ids = Vec::new();
+                            keys.retain(|k| {
+                                let class = algebra.evaluate(result.partition, &[*k]);
+                                if class == result.hole {
+                                    return false;
+                                }
+                                ids.push(result.edges[class as usize]);
+                                true
+                            });
+                            Ground::new(keys.into(), level as usize + 1 == layout.len(), |i, _| {
+                                (ids[i], self.node(ids[i]).head)
+                            })
+                        });
+                    }
+                }
                 s.children.truncate(first);
                 s.memo.insert(key, id);
             }
@@ -680,21 +729,10 @@ impl Store {
             // A reduced level has no node to annotate.
             if node.level as usize == level {
                 node.ground.get_or_init(|| {
-                    let g = if LEAF && level + 1 == self.layout.len() {
-                        Ground::Leaf(keys.into())
-                    } else {
-                        let map = HASH.then(|| {
-                            keys.iter()
-                                .zip(&s.key_labels)
-                                .map(|(&k, &label)| {
-                                    let child = s.children[label as usize];
-                                    (k, (child, state.node(child).head))
-                                })
-                                .collect()
-                        });
-                        Ground::Keys(keys.into(), map)
-                    };
-                    Arc::new(g)
+                    Ground::new(keys.into(), level + 1 == self.layout.len(), |i, _| {
+                        let id = s.children[s.key_labels[i] as usize];
+                        (id, state.node(id).head)
+                    })
                 });
             }
         }

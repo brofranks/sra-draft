@@ -437,6 +437,10 @@ impl Residual<'_> {
         n
     }
 
+    pub fn singleton(self, n: usize, algebra: AlgebraId) -> Option<Function> {
+        (n == 1 && self.node.hole == 0 && !self.foreign(algebra)).then_some(self.node.partition)
+    }
+
     pub fn point(self, pos: usize) -> (u64, Self) {
         let (key, (id, node)) = self.index.store.ground_point(self.id, pos);
         (key, Self { id, node, ..self })
