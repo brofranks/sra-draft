@@ -1338,7 +1338,7 @@ impl Mode for Collect {
 }
 
 /// Fixed binary benchmark over retained, explicitly keyed source roots.
-pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool, const IDS:bool,const AUDIT:bool>(
+pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool, const IDS:bool,const AUDIT:bool,const MODE:bool>(
     r: &IndexRoot, s: &IndexRoot,
 ) -> u64 {
     use crate::backend::Algebra;
@@ -1426,6 +1426,12 @@ pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool, co
     struct Frame<'a> { cursor:Cursor<'a>, path:Option<(V,usize)> }
     let mut stack=vec![Frame{cursor:cursor::<KEYS>(rr,id,full,None,&mut slots[0]),path:None}];
     let mut eval=Run::new(cx,&[Slot{algebra:id,read:true,fixed:true};3]);
+    let mut delivered=0u64;
+    let mut visit=Visit{ends:&[0,2],domain:1,then:&mut |x:Binding<'_>,z:Binding<'_>|{
+        std::hint::black_box((x.cells,z.cells));delivered+=1;ControlFlow::<()>::Continue(())
+    }};
+    let mut memo=();
+    if MODE { visit.enter(&mut memo,rr.key(),0,&eval);visit.sum(); }
     // At R entry the continuation already accounts for the S join read.
     if CELLS { for c in [1,1,0] { eval.push_read(c); } }
     while !stack.is_empty(){
@@ -1436,8 +1442,9 @@ pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool, co
             if l==1 && CELLS { eval.pop_reads(2); }
             if CELLS { eval.push_read(cell); eval.restore(mark); }
             else { old.release(a); }
+            if MODE {visit.push(&mut (),cell,());}
         }
-        let Some((child,v))=frame.cursor.take::<AUDIT>(id,a,&mut slots[l],l==2) else {stack.pop();continue};
+        let Some((child,v))=frame.cursor.take::<AUDIT>(id,a,&mut slots[l],l==2) else { if MODE {visit.finish_sum(());let _=visit.exit(&mut memo,l%2,(),&eval,ControlFlow::Continue(()));} stack.pop();continue};
         let mark=eval.undo.len();
         if CELLS {
             if l!=2 {
@@ -1465,9 +1472,34 @@ pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool, co
                 cursor::<KEYS>(sr,id,y,hit,&mut slots[2])
             }
             2=>cursor::<KEYS>(child,id,full,None,&mut slots[3]),
-            _=>{emit();continue}
+            _=>{if MODE{let _=visit.done(&eval);}else{emit();}continue}
         };
+        if MODE {visit.enter(&mut memo,child.key(),(l+1)%2,&eval);visit.sum();}
         stack.push(Frame{cursor:new,path:None});
     }
+    if MODE {delivered}else{n}
+}
+
+/// Two actual source walks with their fixed binary links supplied directly.
+pub fn nested_ladder(r:&IndexRoot,s:&IndexRoot)->u64{
+    let cx=r.index().context();
+    let slot=Slot{algebra:r.index().algebra(0),read:true,fixed:true};
+    let mut eval=Run::new(cx,&[slot;3]);
+    eval.maps=vec![0,1,1,2];
+    let mut n=0;
+    let mut visit=Visit{ends:&[0,2],domain:1,then:&mut |x:Binding<'_>,z:Binding<'_>|{
+        std::hint::black_box((x.cells,z.cells));n+=1;ControlFlow::<()>::Continue(())
+    }};
+    eval.push_reads(&[slot;2],2..4);
+    let _=r.run(0..2,&mut eval,&mut (),&mut visit,&mut |eval,mode|{
+        eval.remove_reads(0,2);
+        let flow=s.run(2..4,eval,&mut (),mode,&mut |eval,mode|{
+            eval.finish(3,&[0,2],mode,&mut |eval,mode|mode.done(eval))
+        });
+        eval.push_reads(&[slot;2],2..4);
+        eval.reads.rotate_right(2);
+        flow
+    });
+    eval.pop_reads(2);
     n
 }
