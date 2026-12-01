@@ -787,7 +787,11 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
             } else {
                 let (scratch, scan) = &mut eval.refine[frame.slot.unwrap()];
                 if frame.by_set {
-                    let Some((child, keys, all)) = frame.root.next_set(scan) else { break };
+                    // SAFETY: This frame owns the slot prepared by its root,
+                    // and the enclosing walk borrows the source until return.
+                    let Some((child, keys, all)) = (unsafe { frame.root.next_set(scan) }) else {
+                        break;
+                    };
                     (child, (keys.len() == 1).then(|| keys[0]), all.then_some(scratch.p), scratch.p)
                 } else {
                 let Some(child) = frame.root.next_cached(algebra, scratch,frame.classes.as_deref()) else {
