@@ -41,7 +41,7 @@ impl Id {
 pub enum Leaf {
     Absent,
     One(u64),
-    Many(Arc<Ground>),
+    Many(Arc<[u64]>),
 }
 
 impl Leaf {
@@ -49,7 +49,7 @@ impl Leaf {
         match self {
             Self::Absent => None,
             Self::One(k) => Some(std::slice::from_ref(k)),
-            Self::Many(g) => Some(g.keys()),
+            Self::Many(keys) => Some(keys),
         }
     }
 }
@@ -228,19 +228,20 @@ const FLAT: bool = false;
 type Child = (Id, Node);
 pub enum Ground {
     Keys(Box<[u64]>, Option<ahash::AHashMap<u64, Child>>, Box<[Child]>, Option<Box<[Child]>>),
-    Leaf(Box<[u64]>),
+    Leaf(Arc<[u64]>),
 }
 
 impl Ground {
     fn keys(&self) -> &[u64] {
         match self {
-            Self::Keys(keys, ..) | Self::Leaf(keys) => keys,
+            Self::Keys(keys, ..) => keys,
+            Self::Leaf(keys) => keys,
         }
     }
 
     fn new(keys: Box<[u64]>, last: bool, classes: impl FnOnce() -> Box<[Child]>, child: impl Fn(usize, u64) -> Child) -> Arc<Self> {
         Arc::new(if LEAF && last {
-            Self::Leaf(keys)
+            Self::Leaf(keys.into())
         } else {
             let map = HASH.then(|| {
                 keys.iter()
@@ -257,7 +258,8 @@ impl Ground {
 
     pub fn len(&self) -> usize {
         match self {
-            Self::Keys(keys, ..) | Self::Leaf(keys) => keys.len(),
+            Self::Keys(keys, ..) => keys.len(),
+            Self::Leaf(keys) => keys.len(),
         }
     }
     pub fn scan(&self) -> bool {
@@ -294,7 +296,7 @@ impl Stored {
     fn summary(&self) -> Node {
         let leaf = match self.ground.get().map(Arc::as_ref) {
             Some(Ground::Leaf(keys)) if keys.len() == 1 => Leaf::One(keys[0]),
-            Some(Ground::Leaf(_)) => Leaf::Many(self.ground.get().unwrap().clone()),
+            Some(Ground::Leaf(keys)) => Leaf::Many(keys.clone()),
             _ => Leaf::Absent,
         };
         Node { grouped: matches!(leaf, Leaf::Many(_)), leaf, ..self.head.clone() }
