@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{AlgebraId, Context, Predicate};
 use crate::backend::{Algebra, BoolOp, Function, Refine};
-use crate::index_store::{Id, Node, Store};
+use crate::index_store::{Ground, Id, Node, Store};
 use crate::util::count::Count;
 use crate::util::dag::Idx;
 
@@ -82,8 +82,8 @@ impl Index {
                     store
                         .layout()
                         .iter()
-                        .map(|&(index, _)| index)
-                        .eq(algebras.iter().map(|id| id.index))
+                        .map(|&(index, _, keyed)| (index, keyed))
+                        .eq(algebras.iter().map(|id| (id.index, id.is_keyed())))
                 })
                 .cloned()
         };
@@ -91,7 +91,14 @@ impl Index {
         let store = existing.unwrap_or_else(|| {
             let layout = algebras
                 .iter()
-                .map(|id| (id.index, Arc::clone(&cx.data.algebras[id.index].1)))
+                .map(|id| {
+                    let alg = &cx.data.algebras[id.index].1;
+                    assert!(
+                        !id.is_keyed() || alg.sort().words() == 1,
+                        "keyed fields require single-word values"
+                    );
+                    (id.index, Arc::clone(alg), id.is_keyed())
+                })
                 .collect();
             // Arena construction can panic on the target's capacity limits.
             let candidate = Arc::new(Store::new(layout, nodes, edges));
@@ -130,6 +137,7 @@ impl Index {
         AlgebraId {
             context: self.cx.sorts().id(),
             index: self.store.layout()[level].0,
+            keyed: self.store.layout()[level].2,
         }
     }
 
@@ -179,7 +187,10 @@ impl Index {
         let algebra = self.algebra(level);
         let default = self.id(default);
         let cases = cases.iter().map(|&(p, child)| {
-            assert!(p.algebra() == algebra, "case must use the level's algebra");
+            assert!(
+                p.algebra() == algebra.namespace(),
+                "case must use the level's algebra"
+            );
             (p.function(), self.id(child))
         });
         let id = self.store.cases(level, default, cases);
@@ -348,8 +359,8 @@ impl Residual<'_> {
     /// Panics on a terminal or when the algebra differs from this level's.
     pub fn refine(self, algebra: AlgebraId, p: Function, scratch: &mut Refine) {
         assert_eq!(
-            self.index.algebra(self.level()),
-            algebra,
+            self.index.algebra(self.level()).namespace(),
+            algebra.namespace(),
             "query variable uses incompatible algebras"
         );
         self.index
@@ -382,17 +393,57 @@ impl Residual<'_> {
 
     /// The selected child containing the one-word point.
     pub fn seek(self, algebra: AlgebraId, value: u64) -> Option<Self> {
-        assert_eq!(
-            self.index.algebra(self.level()),
-            algebra,
-            "query variable uses incompatible algebras"
-        );
+        let field = self.index.algebra(self.level());
+        if field.is_keyed() {
+            if let Some(hit) = self.with_ground(|g| g.lookup(value)).flatten() {
+                return hit.map(|(id, node)| Self { id, node, ..self });
+            }
+        } else {
+            assert_eq!(
+                field.namespace(),
+                algebra.namespace(),
+                "query variable uses incompatible algebras"
+            );
+        }
         let i = self
             .index
             .cx
-            .resolve(algebra)
+            .resolve(field)
             .evaluate(self.node.partition, &[value]);
         (i != self.node.hole).then(|| self.child(i))
+    }
+
+    #[inline(always)]
+    fn with_ground<T>(self, f: impl FnOnce(&Ground) -> T) -> Option<T> {
+        self.index.store.with_ground(self.id, f)
+    }
+
+    pub fn foreign(self, algebra: AlgebraId) -> bool {
+        self.index.algebra(self.level()).namespace() != algebra.namespace()
+    }
+
+    /// An explicit-key iteration, if this finite node admits it.
+    pub fn points(self, foreign: bool, full: bool) -> Option<usize> {
+        if !self.index.algebra(self.level()).is_keyed() {
+            return None;
+        }
+        let n = self
+            .with_ground(|g| (foreign || (full && g.scan())).then(|| g.len()))
+            .flatten();
+        assert!(
+            !foreign || n.is_some(),
+            "cross-algebra restrictions require an explicit finite keyed node"
+        );
+        n
+    }
+
+    pub fn singleton(self, n: usize, algebra: AlgebraId) -> Option<Function> {
+        (n == 1 && self.node.hole == 0 && !self.foreign(algebra)).then_some(self.node.partition)
+    }
+
+    pub fn point(self, pos: usize) -> (u64, Self) {
+        let (key, (id, node)) = self.index.store.ground_point(self.id, pos);
+        (key, Self { id, node, ..self })
     }
 
     fn child(self, i: u32) -> Self {
