@@ -1728,6 +1728,9 @@ impl<S: Grow> Shared<S> {
     #[inline(always)]
     pub fn read(&self, cx: S::Cx<'_>) -> Read<'_, S> {
         if self.single {
+            if self.requested.load(Ordering::Relaxed) != 0 {
+                self.finish_maintenance(cx);
+            }
             // Single-thread admission uses ordinary load/store arithmetic. Keep
             // the live count so maintenance still waits for any open guard.
             let counter = &self.readers[0].0;
