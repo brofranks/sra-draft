@@ -37,11 +37,29 @@ impl Id {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub enum Leaf {
+    Absent,
+    One(u64),
+    Many(Arc<Ground>),
+}
+
+impl Leaf {
+    pub fn keys(&self) -> Option<&[u64]> {
+        match self {
+            Self::Absent => None,
+            Self::One(k) => Some(std::slice::from_ref(k)),
+            Self::Many(g) => Some(g.keys()),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Node {
     pub level: u32,
     pub partition: Function,
     pub grouped: bool,
+    pub leaf: Leaf,
     /// The class that leads to the empty set, or `u32::MAX`.
     pub hole: u32,
 }
@@ -51,6 +69,7 @@ impl Node {
         level: TERMINAL,
         partition: Function::FALSE,
         grouped: false,
+        leaf: Leaf::Absent,
         hole: u32::MAX,
     };
 }
@@ -248,14 +267,14 @@ impl Ground {
     pub fn direct(&self, pos: usize) -> Option<(u64, Child)> {
         match self {
             Self::Leaf(keys) => Some((keys[pos], (Id::TRUE, Node::TERMINAL))),
-            Self::Keys(keys,_,_,Some(rows)) => Some((keys[pos], rows[pos])),
-            Self::Keys(keys, Some(m), ..) => Some((keys[pos], m[&keys[pos]])),
+            Self::Keys(keys,_,_,Some(rows)) => Some((keys[pos], rows[pos].clone())),
+            Self::Keys(keys, Some(m), ..) => Some((keys[pos], m[&keys[pos]].clone())),
             Self::Keys(_, None, ..) => None,
         }
     }
     pub fn lookup(&self, k: u64) -> Option<Option<Child>> {
         match self {
-            Self::Keys(_, Some(m), ..) => Some(m.get(&k).copied()),
+            Self::Keys(_, Some(m), ..) => Some(m.get(&k).cloned()),
             Self::Leaf(keys) => Some(
                 keys.binary_search(&k)
                     .ok()
@@ -271,14 +290,12 @@ struct Stored {
 }
 impl Stored {
     fn summary(&self) -> Node {
-        let grouped = self
-            .ground
-            .get()
-            .is_some_and(|g| matches!(&**g,Ground::Leaf(keys) if keys.len()>1));
-        Node {
-            grouped,
-            ..self.head
-        }
+        let leaf = match self.ground.get().map(Arc::as_ref) {
+            Some(Ground::Leaf(keys)) if keys.len() == 1 => Leaf::One(keys[0]),
+            Some(Ground::Leaf(_)) => Leaf::Many(self.ground.get().unwrap().clone()),
+            _ => Leaf::Absent,
+        };
+        Node { grouped: matches!(leaf, Leaf::Many(_)), leaf, ..self.head.clone() }
     }
     fn new(head: Node) -> Self {
         Self {
@@ -353,6 +370,7 @@ impl State {
                     level,
                     partition: f,
                     grouped: false,
+        leaf: Leaf::Absent,
                     hole: children
                         .iter()
                         .position(|&child| child == Id::FALSE)
@@ -703,7 +721,7 @@ impl Store {
                     (id, next) = (edges[i], 0);
                     continue;
                 }
-                node.head
+                node.head.clone()
             };
             let level = node.level as usize;
             let algebra = &*self.layout[level].1;

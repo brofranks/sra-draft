@@ -284,7 +284,7 @@ impl IndexRoot {
                 node,
             };
             return (
-                root,
+                root.clone(),
                 hit.map(|v| v.map(|(id, node)| Residual { id, node, ..root })),
             );
         }
@@ -348,7 +348,7 @@ impl Drop for IndexRoot {
 /// A residual tuple set borrowed from a retained source root.
 ///
 /// Descendants stay live across calls into scalar backends and continuations.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Residual<'a> {
     index: &'a Index,
     id: Id,
@@ -378,7 +378,7 @@ pub struct Scan<'a> {
     first: Option<(u64, Residual<'a>)>,
 }
 impl<'a> Scan<'a> {
-    pub fn next(&mut self, root: Residual<'a>) -> Option<(u64, Residual<'a>)> {
+    pub fn next(&mut self, root: &Residual<'a>) -> Option<(u64, Residual<'a>)> {
         if self.pos == self.len {
             return None;
         }
@@ -386,22 +386,27 @@ impl<'a> Scan<'a> {
         self.pos += 1;
         Some(self.first.take().unwrap_or_else(|| {
             if let Some(view)=&self.view && let Some((k,(id,node)))=view.direct(pos){
-                (k,Residual{id,node,..root})
+                (k,Residual{id,node,..root.clone()})
             } else {root.point(pos)}
         }))
     }
 }
 
 impl<'a> Residual<'a> {
+    /// The finite last-level support copied or retained with the child.
+    pub fn leaf(&self) -> Option<&[u64]> {
+        self.node.leaf.keys()
+    }
+
     /// The memo key in this source index during the lifetime of its root.
     #[inline(always)]
-    pub fn key(self) -> usize {
+    pub fn key(&self) -> usize {
         self.id.index()
     }
 
     /// The first constrained level, with terminals at `u32::MAX` after every level.
     #[inline(always)]
-    pub fn level(self) -> usize {
+    pub fn level(&self) -> usize {
         self.node.level as usize
     }
 
@@ -415,7 +420,7 @@ impl<'a> Residual<'a> {
     /// # Panics
     ///
     /// Panics on a terminal or when the algebra differs from this level's.
-    pub fn refine(self, algebra: AlgebraId, p: Function, scratch: &mut Refine) {
+    pub fn refine(&self, algebra: AlgebraId, p: Function, scratch: &mut Refine) {
         assert_eq!(
             self.index.algebra(self.level()).namespace(),
             algebra.namespace(),
@@ -432,14 +437,14 @@ impl<'a> Residual<'a> {
     ///
     /// The index read guard is released before returning, so the caller may
     /// build the child's cell and explore it before asking for the next one.
-    pub fn next(self, algebra: &dyn Algebra, scratch: &mut Refine) -> Option<Self> {
+    pub fn next(&self, algebra: &dyn Algebra, scratch: &mut Refine) -> Option<Self> {
         self.advance(algebra, scratch, false)
             .map(|(child, _)| child)
     }
 
     /// One selected child and a cell reference retained during selection.
     pub fn advance(
-        self,
+        &self,
         algebra: &dyn Algebra,
         scratch: &mut Refine,
         retain: bool,
@@ -450,11 +455,11 @@ impl<'a> Residual<'a> {
     }
 
     /// The selected child containing the one-word point.
-    pub fn seek(self, algebra: AlgebraId, value: u64) -> Option<Self> {
+    pub fn seek(&self, algebra: AlgebraId, value: u64) -> Option<Self> {
         let field = self.index.algebra(self.level());
         if field.is_keyed() {
             if let Some(hit) = self.with_ground(|g| g.lookup(value)).flatten() {
-                return hit.map(|(id, node)| Self { id, node, ..self });
+                return hit.map(|(id, node)| Self { id, node, ..self.clone() });
             }
         } else {
             assert_eq!(
@@ -472,28 +477,28 @@ impl<'a> Residual<'a> {
     }
 
     #[inline(always)]
-    fn with_ground<T>(self, f: impl FnOnce(&Ground) -> T) -> Option<T> {
+    fn with_ground<T>(&self, f: impl FnOnce(&Ground) -> T) -> Option<T> {
         self.index.store.with_ground(self.id, |g|f(g))
     }
 
-    pub fn foreign(self, algebra: AlgebraId) -> bool {
+    pub fn foreign(&self, algebra: AlgebraId) -> bool {
         self.index.algebra(self.level()).namespace() != algebra.namespace()
     }
 
     /// The accepting class of a shared Boolean leaf in this scalar namespace.
     #[inline(always)]
-    pub fn group(self, algebra: AlgebraId) -> Option<(Function, Self)> {
+    pub fn group(&self, algebra: AlgebraId) -> Option<(Function, Self)> {
         (self.node.grouped && self.node.hole == 0 && !self.foreign(algebra)).then(|| {
             (self.node.partition, Self {
                 id: Id::TRUE,
                 node: Node::TERMINAL,
-                ..self
+                ..self.clone()
             })
         })
     }
 
     /// An explicit-key iteration, if this finite node admits it.
-    pub fn points(self, foreign: bool, full: bool) -> Option<Scan<'a>> {
+    pub fn points(&self, foreign: bool, full: bool) -> Option<Scan<'a>> {
         if !foreign && (self.node.grouped || !full) || !self.index.algebra(self.level()).is_keyed(){
             return None;
         }
@@ -501,7 +506,7 @@ impl<'a> Residual<'a> {
             (foreign || g.scan()).then(||Scan{
                 len:g.len(),pos:0,
                 view:(g.len()>1).then(|| Arc::clone(g)),
-                first:g.direct(0).map(|(k,(id,node))|(k,Self{id,node,..self})),
+                first:g.direct(0).map(|(k,(id,node))|(k,Self{id,node,..self.clone()})),
             })
         }).flatten();
         assert!(!foreign || scan.is_some(),"cross-algebra restrictions require an explicit finite keyed node");
@@ -509,7 +514,7 @@ impl<'a> Residual<'a> {
     }
 
     /// Groups a bounded Boolean support into the children it reaches.
-    pub fn refine_set(self, algebra: AlgebraId, p: Function, dead: bool, scan: &mut SetScan) -> bool {
+    pub fn refine_set(&self, algebra: AlgebraId, p: Function, dead: bool, scan: &mut SetScan) -> bool {
         if p.is_constant() || self.foreign(algebra) || !self.index.algebra(self.level()).is_keyed() {
             return false;
         }
@@ -550,37 +555,37 @@ impl<'a> Residual<'a> {
     /// The last successful preparation of `scan` must have used this exact
     /// residual, with its source retained continuously since preparation.
     /// Its copied IDs and headers borrow that source's traced descendants.
-    pub unsafe fn next_set(self, scan: &mut SetScan) -> Option<(Self, &[u64], bool)> {
-        let &((id, node), ref keys) = scan.groups.get(scan.pos)?;
+    pub unsafe fn next_set(&self, scan: &mut SetScan) -> Option<(Self, &[u64], bool)> {
+        let ((id, node), keys) = scan.groups.get(scan.pos)?;
         scan.pos += 1;
-        Some((Self { id, node, ..self }, keys, keys.len() == scan.members.len()))
+        Some((Self { id: *id, node: node.clone(), ..self.clone() }, keys, keys.len() == scan.members.len()))
     }
 
     /// Retains canonical class headers for a partition sweep.
-    pub fn classes(self)->Option<Arc<Ground>> {
+    pub fn classes(&self)->Option<Arc<Ground>> {
         (!self.node.grouped && self.index.algebra(self.level()).is_keyed()
             && self.level()+1 < self.index.arity()).then(||self.index.store.ground_view(self.id)).flatten()
     }
 
-    pub fn next_cached(self, a:&dyn Algebra, scratch:&mut Refine, view:Option<&Ground>)->Option<Self>{
+    pub fn next_cached(&self, a:&dyn Algebra, scratch:&mut Refine, view:Option<&Ground>)->Option<Self>{
         if let Some(Ground::Keys(_,_,classes,_))=view {
             scratch.point=None;
             let (i,_)=a.advance(scratch,&mut |i|i!=self.node.hole,false)?;
-            let (id,node)=classes[i as usize];
-            Some(Self{id,node,..self})
+            let (id,node)=classes[i as usize].clone();
+            Some(Self{id,node,..self.clone()})
         }else{self.next(a,scratch)}
     }
 
-    pub fn singleton(self, n: usize, algebra: AlgebraId) -> Option<Function> {
+    pub fn singleton(&self, n: usize, algebra: AlgebraId) -> Option<Function> {
         (n == 1 && self.node.hole == 0 && !self.foreign(algebra)).then_some(self.node.partition)
     }
 
-    pub fn point(self, pos: usize) -> (u64, Self) {
+    pub fn point(&self, pos: usize) -> (u64, Self) {
         let (key, (id, node)) = self.index.store.ground_point(self.id, pos);
-        (key, Self { id, node, ..self })
+        (key, Self { id, node, ..self.clone() })
     }
 
-    fn child(self, i: u32) -> Self {
+    fn child(&self, i: u32) -> Self {
         let (id, node) = self.index.store.child(self.id, i);
         Self {
             index: self.index,

@@ -643,10 +643,71 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 let mut borrowed = None;
                 if let Some(flow) = cached {
                     result = Some(mode.exit(memo, level, state, eval, flow));
+                } else if root.level() == level && level + 1 == cells.len()
+                    && let Some(keys) = root.leaf()
+                {
+                    let field = eval.cells[cell].algebra;
+                    let foreign = root.foreign(field);
+                    let live = eval.cells[cell].reads != 1 || mode.needs(cell);
+                    let incoming = match eval.cells[cell].value {
+                        Value::Fn(f) => Ok(f),
+                        Value::Point(k, _) | Value::Known(k, _) => Err(k),
+                    };
+                    let mut sum = mode.sum();
+                    let mut stopped = None;
+                    // A native leaf has one accepting class. A foreign field
+                    // delivers points in its own scalar namespace.
+                    for part in keys.chunks(if foreign { 1 } else { keys.len() }) {
+                        let mark = eval.undo.len();
+                        match incoming {
+                            Err(k) if part.binary_search(&k).is_err() => continue,
+                            Err(_) => {}
+                            Ok(f) => {
+                                let algebra = eval.cx.resolve(field);
+                                let mut subset = smallvec::SmallVec::<[u64; 4]>::new();
+                                let selected = if f.is_t() { part } else if live {
+                                    subset.extend(part.iter().copied().filter(|k|
+                                        algebra.evaluate(f, std::slice::from_ref(k)) != 0));
+                                    subset.as_slice()
+                                } else if part.iter().any(|k|
+                                    algebra.evaluate(f, std::slice::from_ref(k)) != 0) {
+                                    part
+                                } else { continue };
+                                if selected.is_empty() { continue; }
+                                if live {
+                                    let alias = (selected.len() == keys.len()).then(||
+                                        root.singleton(1, field)).flatten();
+                                    let value = match (selected, alias) {
+                                        ([k], Some(p)) => Value::Known(*k, p),
+                                        ([k], None) => Value::Point(*k, OnceLock::new()),
+                                        (_, Some(p)) => Value::Fn(p),
+                                        (_, None) => Value::Fn(algebra.set(selected)),
+                                    };
+                                    if alias.is_some() && !eval.sources.contains(source) {
+                                        eval.sources.push(source.clone());
+                                    }
+                                    eval.assign(cell, value, alias.is_some(), usize::MAX);
+                                }
+                            }
+                        }
+                        eval.pop_reads(1);
+                        let flow = then(eval, mode);
+                        eval.push_read(cell);
+                        if live { eval.restore(mark); }
+                        match flow {
+                            ControlFlow::Continue(v) => mode.push(&mut sum, cell, v),
+                            ControlFlow::Break(b) => { stopped = Some(b); break; }
+                        }
+                    }
+                    let flow = match stopped {
+                        Some(b) => ControlFlow::Break(b),
+                        None => ControlFlow::Continue(mode.finish_sum(sum)),
+                    };
+                    result = Some(mode.exit(memo, level, state, eval, flow));
                 } else if let Some((child, sum)) = match eval.cells[cell].value {
                     // A skipped source level admits the full field universe
                     // and can adopt the other source's algebra.
-                    _ if root.level() > level => Some((Some(root), None)),
+                    _ if root.level() > level => Some((Some(root.clone()), None)),
                     Value::Point(k, _) | Value::Known(k, _) => Some((
                         hit.take()
                             .unwrap_or_else(|| root.seek(eval.cells[cell].algebra, k)),
@@ -767,7 +828,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         let algebra = cx.resolve(eval.cells[frame.cell].algebra);
         loop {
             let (child, point, alias, incoming) = if let Some(scan) = &mut frame.points {
-                let Some((k, child)) = scan.next(frame.root) else {
+                let Some((k, child)) = scan.next(&frame.root) else {
                     break;
                 };
                 let incoming = eval.root(frame.cell).1;
