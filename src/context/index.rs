@@ -514,7 +514,15 @@ impl<'a> Residual<'a> {
             return false;
         }
         let Some(view) = self.index.store.ground_view(self.id) else { return false };
-        if !self.index.cx.resolve(algebra).bounded_members(p, view.len(), &mut scan.members) {
+        let classes = match &*view {
+            Ground::Keys(_, _, classes, _) => classes.len(),
+            Ground::Leaf(_) => 2,
+        };
+        let accepting = classes - usize::from(self.node.hole != u32::MAX);
+        // A one-child sweep needs no grouping. Otherwise budget two member
+        // lookups per class (including the hole), bounded by the key count.
+        if accepting <= 1 || !self.index.cx.resolve(algebra)
+            .bounded_members(p, view.len().min(classes.saturating_mul(2)), &mut scan.members) {
             return false;
         }
         scan.groups.clear();
