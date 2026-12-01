@@ -199,7 +199,7 @@ type State = Dag<Id, Stored, Id>;
 
 const HASH: bool = true;
 const LEAF: bool = true;
-const GROUP: bool = false;
+const GROUP: bool = true;
 const FLAT: bool = false;
 
 type Child = (Id, Node);
