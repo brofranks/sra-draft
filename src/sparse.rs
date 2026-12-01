@@ -996,6 +996,17 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
     }
 
     fn next(&self, scratch: &mut Refine, select: &mut dyn FnMut(u32) -> bool) -> Option<u32> {
+        self.advance(scratch, select, false).map(|(i, _)| i)
+    }
+
+    fn advance(
+        &self,
+        scratch: &mut Refine,
+        select: &mut dyn FnMut(u32) -> bool,
+        retain: bool,
+    ) -> Option<(u32, Option<Function>)> {
+        let guard = (scratch.position.is_none() && !scratch.p.is_f())
+            .then(|| self.store.shared.read(self.store.threads));
         if scratch.position.is_none() {
             scratch.position = Some(0);
             let Refine {
@@ -1012,7 +1023,7 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
                     break 'sweep;
                 }
                 let l = self.l;
-                let state = self.store.shared.read(self.store.threads);
+                let state = guard.as_ref().unwrap();
                 let (a, b) = (state.node(*f), state.node(*p));
                 let stride = l.stride();
                 // A one-class partition and a single point both give a cell equal to p.
@@ -1030,7 +1041,6 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
                     None
                 };
                 if let Some(class) = single {
-                    drop(state);
                     groups.group(class, 0, select);
                     break 'sweep;
                 }
@@ -1137,7 +1147,25 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
         let i = scratch.position.unwrap();
         let (class, ..) = scratch.groups.selected(i)?;
         (scratch.class, scratch.position) = (class, Some(i + 1));
-        Some(class)
+        let token = if retain && let Some(state) = guard.as_ref() {
+            let alias = if scratch.groups.reached() == 1 {
+                Some(scratch.p)
+            } else if scratch.identity && class == 1 {
+                Some(scratch.f)
+            } else {
+                None
+            };
+            if let Some(f) = alias
+                && !f.is_constant()
+            {
+                // The nested read borrows the already admitted state.
+                state.nested().inc_ref(f);
+            }
+            alias
+        } else {
+            None
+        };
+        Some((class, token))
     }
 
     fn cell(&self, scratch: &mut Refine) -> Function {

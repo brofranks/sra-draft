@@ -1552,7 +1552,7 @@ pub struct Read<'a, S> {
     /// in a by-value guard, must stay valid until that call returns, while the
     /// release inside a call such as `drop` lets a writer take exclusive access.
     store: *const S,
-    counter: &'a AtomicU32,
+    counter: Option<&'a AtomicU32>,
 }
 
 // SAFETY: the guard acts as a shared reference to the store and to its counter,
@@ -1561,6 +1561,18 @@ unsafe impl<S: Sync> Send for Read<'_, S> {}
 
 // SAFETY: a shared guard only lends shared references to the store.
 unsafe impl<S: Sync> Sync for Read<'_, S> {}
+
+impl<S> Read<'_, S> {
+    /// Borrows this admission until the nested guard is dropped. The outer
+    /// guard stays live even when maintenance is requested in the meantime.
+    #[inline(always)]
+    pub fn nested(&self) -> Read<'_, S> {
+        Read {
+            store: self.store,
+            counter: None,
+        }
+    }
+}
 
 impl<S> Deref for Read<'_, S> {
     type Target = S;
@@ -1581,7 +1593,9 @@ impl<S: Debug> Debug for Read<'_, S> {
 impl<S> Drop for Read<'_, S> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
+        if let Some(counter) = self.counter {
+            counter.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -1686,7 +1700,8 @@ impl<S: Grow> Shared<S> {
     /// maintenance itself with `cx` when needed.
     ///
     /// A thread must drop its [`Read`] before admitting another attempt to this
-    /// store, or it can deadlock against maintenance requested meanwhile. Nested
+    /// store, or it can deadlock against maintenance requested meanwhile. Pass
+    /// the admitted state by reference to nested reads of the same store. Nested
     /// admissions to different stores must follow a consistent total order across
     /// threads, so pending maintenance cannot create a wait cycle.
     ///
@@ -1714,7 +1729,7 @@ impl<S: Grow> Shared<S> {
             if self.requested.load(Ordering::SeqCst) == 0 {
                 return Read {
                     store: self.store.get(),
-                    counter,
+                    counter: Some(counter),
                 };
             }
 

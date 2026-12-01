@@ -627,10 +627,10 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         let algebra = cx.resolve(eval.cells[frame.cell].algebra);
         loop {
             let scratch = &mut eval.refine[frame.slot];
-            let Some(child) = frame.root.next(algebra, scratch) else {
+            let Some((child, token)) = frame.root.advance(algebra, scratch, true) else {
                 break;
             };
-            let p = algebra.cell(scratch);
+            let p = token.unwrap_or_else(|| algebra.cell(scratch));
             if let Some(mark) = eval.tighten(frame.cell, p) {
                 frame.mark = mark;
                 debug_assert_eq!(eval.reads.last(), Some(&frame.cell));

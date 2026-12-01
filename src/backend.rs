@@ -693,6 +693,18 @@ pub trait Algebra: Send + Sync {
     /// use this store, including another refinement, before the next call.
     fn next(&self, scratch: &mut Refine, select: &mut dyn FnMut(u32) -> bool) -> Option<u32>;
 
+    /// Advances and optionally retains an immediately available cell under
+    /// the same admission. A returned token owns one reference. An absent
+    /// token leaves construction to `cell` after the guard is released.
+    fn advance(
+        &self,
+        scratch: &mut Refine,
+        select: &mut dyn FnMut(u32) -> bool,
+        _retain: bool,
+    ) -> Option<(u32, Option<Function>)> {
+        self.next(scratch, select).map(|i| (i, None))
+    }
+
     /// The cell of the class most recently yielded by [`Self::next`] on
     /// `scratch`.
     ///
