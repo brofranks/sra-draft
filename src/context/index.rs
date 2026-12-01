@@ -364,13 +364,33 @@ impl Residual<'_> {
     /// The index read guard is released before returning, so the caller may
     /// build the child's cell and explore it before asking for the next one.
     pub fn next(self, algebra: &dyn Algebra, scratch: &mut Refine) -> Option<Self> {
+        scratch.point = None;
         let i = algebra.next(scratch, &mut |i| i != self.node.hole)?;
+        Some(self.child(i))
+    }
+
+    /// The selected child containing the one-word point.
+    pub fn seek(self, algebra: AlgebraId, value: u64) -> Option<Self> {
+        assert_eq!(
+            self.index.algebra(self.level()),
+            algebra,
+            "query variable uses incompatible algebras"
+        );
+        let i = self
+            .index
+            .cx
+            .resolve(algebra)
+            .evaluate(self.node.partition, &[value]);
+        (i != self.node.hole).then(|| self.child(i))
+    }
+
+    fn child(self, i: u32) -> Self {
         let (id, node) = self.index.store.child(self.id, i);
-        Some(Self {
+        Self {
             index: self.index,
             id,
             node,
-        })
+        }
     }
 }
 

@@ -13,7 +13,7 @@
 //! exact branches.
 
 use std::ops::{ControlFlow, Range};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::backend::{BoolOp, Function, MapSpec, Refine};
 use crate::context::{AlgebraId, Context, Predicate};
@@ -67,15 +67,31 @@ impl<'a> Binding<'a> {
     }
 }
 
-/// One referenced root in a bound algebra; the run owns the reference.
+/// A function token or a singleton with an optional materialized root.
+#[derive(PartialEq, Eq)]
+enum Value {
+    Fn(Function),
+    Point(u64, OnceLock<Function>),
+}
+
+impl Value {
+    fn token(&self) -> Option<Function> {
+        match self {
+            Self::Fn(f) => Some(*f),
+            Self::Point(_, f) => f.get().copied(),
+        }
+    }
+}
+
+/// One restriction in a bound algebra, owning its root once materialized.
 ///
 /// Cells hold raw tokens rather than [`Predicate`] handles so each delivered
 /// refinement cell costs one reference count, not a context clone as well.
 pub struct Cell {
-    /// The algebra interpreting `function`.
+    /// The algebra interpreting the restriction.
     pub algebra: AlgebraId,
-    /// The current root; the run owns one reference on it.
-    pub function: Function,
+    /// The current restriction, shared by every occurrence of this cell.
+    value: Value,
     reads: usize,
 }
 
@@ -109,7 +125,7 @@ pub struct Run<'c> {
     /// The active equations, a forest over cells.
     pub equations: Vec<Equation>,
     /// Cell roots replaced by the narrowings in progress, restored on return.
-    undo: Vec<(usize, Function)>,
+    undo: Vec<(usize, Value)>,
     /// Refinement buffers, used as a stack by open levels.
     ///
     /// A level keeps its refinement suspended while its children run, so each
@@ -146,7 +162,7 @@ impl<'c> Run<'c> {
             self.cx.resolve(slot.algebra);
             Cell {
                 algebra: slot.algebra,
-                function: Function::TRUE,
+                value: Value::Fn(Function::TRUE),
                 reads: 0,
             }
         }));
@@ -161,14 +177,18 @@ impl<'c> Run<'c> {
     #[inline(always)]
     pub fn root(&self, cell: usize) -> (AlgebraId, Function) {
         let c = &self.cells[cell];
-        (c.algebra, c.function)
+        let f = match &c.value {
+            Value::Point(k, token) => *token.get_or_init(|| self.cx.resolve(c.algebra).set(&[*k])),
+            Value::Fn(f) => *f,
+        };
+        (c.algebra, f)
     }
 
     /// A handle on the current root of `cell`, with its own reference.
     #[inline(always)]
     pub fn predicate(&self, cell: usize) -> Predicate {
-        let c = &self.cells[cell];
-        self.cx.predicate(c.algebra, c.function)
+        let (a, f) = self.root(cell);
+        self.cx.predicate(a, f)
     }
 
     /// Restricts `cell` to `p` outright, outside every narrowing.
@@ -180,9 +200,9 @@ impl<'c> Run<'c> {
             "predicate uses an incompatible algebra"
         );
         self.cx.resolve(c.algebra).inc_ref(p.function());
-        self.cx
-            .resolve(c.algebra)
-            .dec_ref(std::mem::replace(&mut c.function, p.function()));
+        if let Some(old) = std::mem::replace(&mut c.value, Value::Fn(p.function())).token() {
+            self.cx.resolve(c.algebra).dec_ref(old);
+        }
     }
 
     /// Records one pending read of `cell`.
@@ -264,8 +284,8 @@ impl<'c> Run<'c> {
     /// forest reaches from a nonempty `p` stays nonempty: a transferred
     /// predicate is empty only for the first assignment of an equation, which
     /// [`Self::narrow`] rejects before assigning.
-    fn assign(&mut self, cell: usize, p: Function, from: usize) {
-        let old = std::mem::replace(&mut self.cells[cell].function, p);
+    fn assign(&mut self, cell: usize, p: Value, from: usize) {
+        let old = std::mem::replace(&mut self.cells[cell].value, p);
         self.undo.push((cell, old));
         for i in 0..self.equations.len() {
             let eq = &self.equations[i];
@@ -275,11 +295,11 @@ impl<'c> Run<'c> {
             }
             let other = if x == cell { y } else { x };
             let next = self.transfer(&eq.map, x, y, x == cell);
-            if next == self.cells[other].function {
+            if next == self.root(other).1 {
                 self.cx.resolve(self.cells[other].algebra).dec_ref(next);
                 continue;
             }
-            self.assign(other, next, i);
+            self.assign(other, Value::Fn(next), i);
         }
     }
 
@@ -297,9 +317,9 @@ impl<'c> Run<'c> {
         );
         let algebra = self.cx.resolve(p.algebra);
         if image {
-            algebra.image(map, p.function, q.function)
+            algebra.image(map, self.root(x).1, self.root(y).1)
         } else {
-            algebra.preimage(map, p.function, q.function)
+            algebra.preimage(map, self.root(x).1, self.root(y).1)
         }
     }
 
@@ -329,7 +349,7 @@ impl<'c> Run<'c> {
         };
         let cx = self.cx;
         let algebra = self.cells[cell].algebra;
-        let mut cursor = cx.resolve(algebra).members(self.cells[cell].function);
+        let mut cursor = cx.resolve(algebra).members(self.root(cell).1);
         let mut out = mode.sum();
         while let Some(value) = cursor.next() {
             let point = cx.resolve(algebra).set(value);
@@ -388,7 +408,7 @@ impl<'c> Run<'c> {
         mode: &mut M,
         then: impl FnOnce(&mut Self, &mut M) -> Flow<M>,
     ) -> Flow<M> {
-        let Some(mark) = self.tighten(cell, p) else {
+        let Some(mark) = self.tighten(cell, Value::Fn(p)) else {
             return ControlFlow::Continue(mode.identity());
         };
         let result = then(self, mode);
@@ -402,14 +422,18 @@ impl<'c> Run<'c> {
     ///
     /// An empty `p` changes nothing and returns `None`.
     #[inline(always)]
-    pub fn tighten(&mut self, cell: usize, p: Function) -> Option<usize> {
-        if p.is_f() {
-            self.cx.resolve(self.cells[cell].algebra).dec_ref(p);
+    fn tighten(&mut self, cell: usize, p: Value) -> Option<usize> {
+        if p == Value::Fn(Function::FALSE) {
+            self.cx
+                .resolve(self.cells[cell].algebra)
+                .dec_ref(Function::FALSE);
             return None;
         }
         let mark = self.undo.len();
-        if self.equations.is_empty() && p == self.cells[cell].function {
-            self.cx.resolve(self.cells[cell].algebra).dec_ref(p);
+        if self.equations.is_empty() && p == self.cells[cell].value {
+            if let Some(f) = p.token() {
+                self.cx.resolve(self.cells[cell].algebra).dec_ref(f);
+            }
         } else {
             self.assign(cell, p, usize::MAX);
         }
@@ -421,9 +445,9 @@ impl<'c> Run<'c> {
     pub fn restore(&mut self, mark: usize) {
         for (cell, old) in self.undo.drain(mark..).rev() {
             let c = &mut self.cells[cell];
-            self.cx
-                .resolve(c.algebra)
-                .dec_ref(std::mem::replace(&mut c.function, old));
+            if let Some(f) = std::mem::replace(&mut c.value, old).token() {
+                self.cx.resolve(c.algebra).dec_ref(f);
+            }
         }
     }
 }
@@ -431,11 +455,15 @@ impl<'c> Run<'c> {
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         // Unwinding leaves replaced roots owned by pending narrowings.
-        for &(cell, old) in &self.undo {
-            self.cx.resolve(self.cells[cell].algebra).dec_ref(old);
+        for (cell, old) in &self.undo {
+            if let Some(f) = old.token() {
+                self.cx.resolve(self.cells[*cell].algebra).dec_ref(f);
+            }
         }
         for c in &self.cells {
-            self.cx.resolve(c.algebra).dec_ref(c.function);
+            if let Some(f) = c.value.token() {
+                self.cx.resolve(c.algebra).dec_ref(f);
+            }
         }
     }
 }
@@ -545,7 +573,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         /// The sum over the explored cells, or `None` for a skipped level.
         sum: Option<M::Sum>,
         /// The slot of this level's suspended refinement in `Run::refine`.
-        slot: usize,
+        slot: Option<usize>,
         /// The undo mark of the cell being explored.
         mark: usize,
     }
@@ -563,9 +591,21 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 let (state, cached) = mode.enter(memo, root.key(), level, eval);
                 if let Some(flow) = cached {
                     result = Some(mode.exit(memo, level, state, eval, flow));
-                } else if root.level() > level {
+                } else if let Some((child, sum)) = match eval.cells[cell].value {
                     // A skipped source level admits the full field universe
                     // and can adopt the other source's algebra.
+                    _ if root.level() > level => Some((Some(root), None)),
+                    Value::Point(k, _) => {
+                        Some((root.seek(eval.cells[cell].algebra, k), Some(mode.sum())))
+                    }
+                    _ => None,
+                } {
+                    let Some(child) = child else {
+                        let empty = mode.finish_sum(sum.unwrap());
+                        result =
+                            Some(mode.exit(memo, level, state, eval, ControlFlow::Continue(empty)));
+                        continue;
+                    };
                     debug_assert_eq!(eval.reads.last(), Some(&cell));
                     eval.pop_reads(1);
                     frames.push(Frame {
@@ -573,11 +613,11 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         level,
                         state,
                         root,
-                        sum: None,
-                        slot: 0,
+                        sum,
+                        slot: None,
                         mark: 0,
                     });
-                    next = Some((root, level + 1));
+                    next = Some((child, level + 1));
                     continue;
                 } else {
                     let slot = eval.open;
@@ -585,9 +625,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         eval.refine.push(Refine::default());
                     }
                     eval.open += 1;
-                    let Cell {
-                        algebra, function, ..
-                    } = eval.cells[cell];
+                    let (algebra, function) = eval.root(cell);
                     root.refine(algebra, function, &mut eval.refine[slot]);
                     frames.push(Frame {
                         cell,
@@ -595,7 +633,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         state,
                         root,
                         sum: Some(mode.sum()),
-                        slot,
+                        slot: Some(slot),
                         mark: 0,
                     });
                 }
@@ -606,18 +644,27 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         };
         if let Some(flow) = result.take() {
             eval.push_read(frame.cell);
-            match (&mut frame.sum, flow) {
-                (Some(sum), ControlFlow::Continue(value)) => {
-                    eval.restore(frame.mark);
-                    mode.push(sum, frame.cell, value);
-                }
-                (sum, flow) => {
-                    if sum.is_some() {
-                        eval.restore(frame.mark);
-                        eval.open -= 1;
+            if frame.slot.is_none() {
+                let f = frames.pop().unwrap();
+                let flow = flow.map_continue(|value| match f.sum {
+                    Some(mut sum) => {
+                        mode.push(&mut sum, f.cell, value);
+                        mode.finish_sum(sum)
                     }
+                    None => value,
+                });
+                result = Some(mode.exit(memo, f.level, f.state, eval, flow));
+                continue;
+            }
+            eval.restore(frame.mark);
+            match flow {
+                ControlFlow::Continue(value) => {
+                    mode.push(frame.sum.as_mut().unwrap(), frame.cell, value)
+                }
+                ControlFlow::Break(b) => {
+                    eval.open -= 1;
                     let f = frames.pop().unwrap();
-                    result = Some(mode.exit(memo, f.level, f.state, eval, flow));
+                    result = Some(mode.exit(memo, f.level, f.state, eval, ControlFlow::Break(b)));
                     continue;
                 }
             }
@@ -626,11 +673,14 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         let cx = eval.cx;
         let algebra = cx.resolve(eval.cells[frame.cell].algebra);
         loop {
-            let scratch = &mut eval.refine[frame.slot];
+            let scratch = &mut eval.refine[frame.slot.unwrap()];
             let Some(child) = frame.root.next(algebra, scratch) else {
                 break;
             };
-            let p = algebra.cell(scratch);
+            let p = match scratch.point {
+                Some(k) => Value::Point(k, OnceLock::new()),
+                None => Value::Fn(algebra.cell(scratch)),
+            };
             if let Some(mark) = eval.tighten(frame.cell, p) {
                 frame.mark = mark;
                 debug_assert_eq!(eval.reads.last(), Some(&frame.cell));
@@ -674,7 +724,7 @@ impl Exec for IndexRoot {
         debug_assert_eq!(map.len(), arity);
         if map
             .clone()
-            .any(|i| eval.cells[eval.maps[i]].function.is_f())
+            .any(|i| eval.cells[eval.maps[i]].value == Value::Fn(Function::FALSE))
         {
             return ControlFlow::Continue(mode.identity());
         }
@@ -685,7 +735,9 @@ impl Exec for IndexRoot {
             .rposition(|i| {
                 let cell = eval.maps[map.start + i];
                 // A repeated cell stops the scan at its last occurrence.
-                eval.cells[cell].reads != 1 || !eval.cells[cell].function.is_t() || mode.needs(cell)
+                eval.cells[cell].reads != 1
+                    || eval.cells[cell].value != Value::Fn(Function::TRUE)
+                    || mode.needs(cell)
             })
             .map_or(0, |i| i + 1);
         let result = walk(
@@ -832,7 +884,7 @@ pub type Memo = Vec<MemoLevel>;
 #[derive(Default)]
 pub struct MemoLevel {
     /// Cached suffix roots by key.
-    pub entries: Map<Box<[usize]>, IndexRoot>,
+    pub entries: Map<Box<[u64]>, IndexRoot>,
     /// Retained predicates keeping the keys' tokens live.
     pub live: Vec<Predicate>,
     /// Fingerprints of the keys computed so far.
@@ -884,7 +936,7 @@ pub struct Collect {
     levels: Vec<Vec<usize>>,
     pending: Vec<bool>,
     retired: Vec<usize>,
-    key: Vec<usize>,
+    key: Vec<u64>,
     branches: Vec<bool>,
     /// Output coordinates no source has finalized yet, the multiplicity of
     /// the pending cells: one aliased cell can occupy several levels.
@@ -984,7 +1036,7 @@ impl Mode for Collect {
     type Memo = Memo;
     type Sum = Sum;
     /// The first retirement of the level and the key of a suffix to store.
-    type Level = (usize, Option<Box<[usize]>>);
+    type Level = (usize, Option<Box<[u64]>>);
     #[inline(always)]
     fn sum(&mut self) -> Self::Sum {
         self.sums.pop().unwrap_or_default()
@@ -1113,15 +1165,16 @@ impl Mode for Collect {
             memo.resize_with(level + 1, MemoLevel::default);
         }
         self.key.clear();
-        self.key.push(self.branches.len());
+        self.key.push(self.branches.len() as u64);
         self.key
-            .extend(self.branches.iter().map(|&right| usize::from(right)));
-        self.key.push(root);
-        self.key.extend(
-            eval.reads
-                .iter()
-                .map(|&cell| eval.cells[cell].function.index()),
-        );
+            .extend(self.branches.iter().map(|&right| u64::from(right)));
+        self.key.push(root as u64);
+        for &cell in &eval.reads {
+            match eval.cells[cell].value {
+                Value::Fn(f) => self.key.push(f.index() as u64),
+                Value::Point(k, _) => self.key.extend([u64::MAX, k]),
+            }
+        }
         if let Some(suffix) = memo[level].entries.get(self.key.as_slice()).cloned() {
             return ((start, None), Some(self.observe(suffix, eval)));
         }
@@ -1143,9 +1196,12 @@ impl Mode for Collect {
         mut result: Flow<Self>,
     ) -> Flow<Self> {
         if let (Some(key), ControlFlow::Continue(suffix)) = (key, &result) {
-            memo[level]
-                .live
-                .extend(eval.reads.iter().map(|&cell| eval.predicate(cell)));
+            memo[level].live.extend(
+                eval.reads
+                    .iter()
+                    .filter(|&&c| matches!(eval.cells[c].value, Value::Fn(_)))
+                    .map(|&cell| eval.predicate(cell)),
+            );
             memo[level].entries.insert(key, suffix.clone());
         }
         while self.retired.len() > start {

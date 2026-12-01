@@ -869,6 +869,12 @@ fn sibling_refinements_reuse_scratch_across_zero_and_the_maximum() {
             cells(&*alg, f, point, &mut scratch, |_| true),
             [(class, vec![x])]
         );
+        alg.refine(f, point, &mut scratch);
+        assert_eq!(alg.next(&mut scratch, &mut |_| true), Some(class));
+        assert_eq!(scratch.point, Some(x));
+        alg.refine(point, Function::TRUE, &mut scratch);
+        assert_eq!(alg.next(&mut scratch, &mut |c| c == 1), Some(1));
+        assert_eq!(scratch.point, Some(x));
         alg.dec_ref(point);
     }
     for f in [f, p, q] {

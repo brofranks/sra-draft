@@ -496,6 +496,38 @@ struct SparseAlgebra<L> {
 }
 
 impl<L: Layout> SparseAlgebra<L> {
+    /// Whether the Boolean run boundaries describe exactly one member.
+    #[inline(always)]
+    fn singleton(&self, initial: u32, edges: &[u64]) -> bool {
+        let l = self.l;
+        let stride = l.stride();
+        if edges.len() == stride {
+            let key = l.key(edges);
+            let words = l.key_words(&key);
+            return if initial == 1 {
+                words[0] == 1 && words[1..].iter().all(|&w| w == 0)
+            } else {
+                words.last() == Some(&self.sort.top_mask())
+                    && words[..words.len() - 1].iter().all(|&w| w == u64::MAX)
+            };
+        }
+        initial == 0
+            && edges.len() == 2 * stride
+            && l.follows(l.key(edges), l.key(&edges[stride..]))
+    }
+
+    /// The one-word point described by these Boolean run boundaries.
+    #[inline(always)]
+    fn point(&self, initial: u32, edges: &[u64]) -> Option<u64> {
+        (self.sort.words() == 1 && self.singleton(initial, edges)).then(|| {
+            if initial == 1 {
+                0
+            } else {
+                self.l.key_words(&self.l.key(edges))[0]
+            }
+        })
+    }
+
     /// The images of `p` under `map` within `q`, or with `image` false, the
     /// members of `p` whose image lies in `q`.
     fn transfer(&self, map: &MapSpec, p: Function, q: Function, image: bool) -> Function {
@@ -1006,6 +1038,7 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
                 ..
             } = scratch;
             groups.restart();
+            scratch.shortcuts = [None; 2];
             *identity = false;
             'sweep: {
                 if p.is_f() {
@@ -1018,14 +1051,22 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
                 // A one-class partition and a single point both give a cell equal to p.
                 // A Boolean map's runs alternate, so two transitions from a false
                 // initial payload bound the entire included run.
-                let single = if f.is_f() {
-                    Some(0)
-                } else if b.initial == 0
-                    && b.edges.len() == 2 * stride
-                    && l.follows(l.key(b.edges), l.key(&b.edges[stride..]))
-                {
-                    let i = search(l, a.edges, l.key(b.edges));
+                let single = if self.singleton(b.initial, b.edges) {
+                    if self.sort.words() == 1 {
+                        scratch.shortcuts[0] = Some(if b.initial == 1 {
+                            0
+                        } else {
+                            l.key_words(&l.key(b.edges))[0]
+                        });
+                    }
+                    let i = if b.initial == 1 {
+                        0
+                    } else {
+                        search(l, a.edges, l.key(b.edges))
+                    };
                     Some(run_payload(l, a.initial, a.edges, i))
+                } else if f.is_f() {
+                    Some(0)
                 } else {
                     None
                 };
@@ -1051,6 +1092,10 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
                     groups.group(a.initial, 1, select);
                 }
                 if *identity && n != 0 {
+                    scratch.shortcuts = [
+                        self.point(1 - a.initial, a.edges),
+                        self.point(a.initial, a.edges),
+                    ];
                     groups.group(1 - a.initial, 0, select);
                 }
                 // Selection is asked once per class. Declined boundaries are discarded.
@@ -1135,7 +1180,15 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
             }
         }
         let i = scratch.position.unwrap();
-        let (class, ..) = scratch.groups.selected(i)?;
+        let single = scratch.groups.reached() == 1;
+        let (class, initial, transitions) = scratch.groups.selected(i)?;
+        scratch.point = if single {
+            scratch.shortcuts[0]
+        } else if scratch.identity {
+            scratch.shortcuts[class as usize]
+        } else {
+            self.point(initial, transitions)
+        };
         (scratch.class, scratch.position) = (class, Some(i + 1));
         Some(class)
     }

@@ -356,6 +356,11 @@ pub struct Refine {
     pub position: Option<usize>,
     /// Whether the cells come from flipping the payloads of a Boolean map.
     pub identity: bool,
+    /// Optional one-word singleton for the most recently yielded cell.
+    /// Clear before calling a backend that may leave the hint unset.
+    pub point: Option<u64>,
+    /// Singleton keys known before a sparse shortcut yields its classes.
+    pub shortcuts: [Option<u64>; 2],
     /// Buffered transitions for selected classes.
     pub groups: Groups,
     /// Node pairs of the product still to discover.
@@ -374,6 +379,8 @@ impl Default for Refine {
             class: 0,
             position: None,
             identity: false,
+            point: None,
+            shortcuts: [None; 2],
             groups: Groups::default(),
             stack: Vec::new(),
             seen: Set::default(),
