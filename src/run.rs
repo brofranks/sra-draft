@@ -71,13 +71,14 @@ impl<'a> Binding<'a> {
 #[derive(PartialEq, Eq)]
 enum Value {
     Fn(Function),
+    Known(u64, Function),
     Point(u64, OnceLock<Function>),
 }
 
 impl Value {
     fn token(&self) -> Option<Function> {
         match self {
-            Self::Fn(f) => Some(*f),
+            Self::Fn(f) | Self::Known(_, f) => Some(*f),
             Self::Point(_, f) => f.get().copied(),
         }
     }
@@ -185,7 +186,7 @@ impl<'c> Run<'c> {
         let c = &self.cells[cell];
         let f = match &c.value {
             Value::Point(k, token) => *token.get_or_init(|| self.cx.resolve(c.algebra).set(&[*k])),
-            Value::Fn(f) => *f,
+            Value::Fn(f) | Value::Known(_, f) => *f,
         };
         (c.algebra, f)
     }
@@ -618,7 +619,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     // A skipped source level admits the full field universe
                     // and can adopt the other source's algebra.
                     _ if root.level() > level => Some((Some(root), None)),
-                    Value::Point(k, _) => {
+                    Value::Point(k, _) | Value::Known(k, _) => {
                         Some((root.seek(eval.cells[cell].algebra, k), Some(mode.sum())))
                     }
                     _ => None,
@@ -713,12 +714,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     }
                     if let Some(k) = scratch.point {
                         // The input restriction stays in undo, or the source owns f.
-                        eval.assign(
-                            frame.cell,
-                            Value::Point(k, OnceLock::from(f)),
-                            true,
-                            usize::MAX,
-                        );
+                        eval.assign(frame.cell, Value::Known(k, f), true, usize::MAX);
                     } else if f != scratch.p {
                         eval.assign(frame.cell, Value::Fn(f), true, usize::MAX);
                     }
@@ -1215,7 +1211,7 @@ impl Mode for Collect {
         for &cell in &eval.reads {
             match eval.cells[cell].value {
                 Value::Fn(f) => self.key.push(f.index() as u64),
-                Value::Point(k, _) => self.key.extend([u64::MAX, k]),
+                Value::Point(k, _) | Value::Known(k, _) => self.key.extend([u64::MAX, k]),
             }
         }
         if let Some(suffix) = memo[level].entries.get(self.key.as_slice()).cloned() {
