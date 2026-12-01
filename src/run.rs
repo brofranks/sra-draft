@@ -1338,7 +1338,7 @@ impl Mode for Collect {
 }
 
 /// Fixed binary benchmark over retained, explicitly keyed source roots.
-pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool>(
+pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool, const IDS:bool,const AUDIT:bool>(
     r: &IndexRoot, s: &IndexRoot,
 ) -> u64 {
     use crate::backend::Algebra;
@@ -1370,12 +1370,22 @@ pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool>(
         }
     }
     impl<'a> Cursor<'a>{
-        fn take(&mut self, id:AlgebraId, a:&dyn Algebra, slot:&mut Refine, dead:bool)->Option<(Residual<'a>,V)>{
+        fn take<const AUDIT:bool>(&mut self, id:AlgebraId, a:&dyn Algebra, slot:&mut Refine, dead:bool)->Option<(Residual<'a>,V)>{
             match self {
                 Self::One(one)=>one.take(),
                 Self::Keys(root,scan)=>scan.next(*root).map(|(k,c)|(c,V::Point(k,root.singleton(scan.len,id)))),
                 Self::Classes(root)=>{
                     let c=root.next(a,slot)?;
+                    if AUDIT {
+                        let words=slot.groups.selected(slot.position.unwrap()-1).unwrap().2.len();
+                        WRITES.with(|stats| {
+                            let (mut all,mut skipped,mut retired)=stats.get();
+                            all+=words;
+                            if dead || slot.point.is_some() || a.alias(slot).is_some() {skipped+=words;}
+                            if dead {retired+=words;}
+                            stats.set((all,skipped,retired));
+                        });
+                    }
                     let v=if dead { V::Set(Function::TRUE,false) }
                     else if let Some(k)=slot.point { V::Point(k,a.alias(slot)) }
                     else if let Some(f)=a.alias(slot) { V::Set(f,false) }
@@ -1389,25 +1399,28 @@ pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool>(
     let id=r.index().algebra(0).namespace();
     let a=cx.resolve(id);
     let full=V::Set(Function::TRUE,false);
+    thread_local!{static WRITES:std::cell::Cell<(usize,usize,usize)>=const{std::cell::Cell::new((0,0,0))};}
     let mut slots:[Refine;4]=Default::default();
+    slots[2].ids_only=IDS;
     let mut n=0u64;
     let mut emit=|| { std::hint::black_box((&[0usize][..], &[2usize][..])); n+=1; };
     let (rr,_)=r.open_point(None);
     if !FRAMES {
         let mut xs=cursor::<KEYS>(rr,id,full,None,&mut slots[0]);
-        while let Some((ry,x))=xs.take(id,a,&mut slots[0],false) {
+        while let Some((ry,x))=xs.take::<AUDIT>(id,a,&mut slots[0],false) {
             let mut ys=cursor::<KEYS>(ry,id,full,None,&mut slots[1]);
-            while let Some((_,y))=ys.take(id,a,&mut slots[1],false) {
+            while let Some((_,y))=ys.take::<AUDIT>(id,a,&mut slots[1],false) {
                 let (sr,hit)=s.open_point(match y { V::Point(k,_)=>Some(k), _=>None });
                 let mut js=cursor::<KEYS>(sr,id,y,hit,&mut slots[2]);
-                while let Some((sz,_))=js.take(id,a,&mut slots[2],true) {
+                while let Some((sz,_))=js.take::<AUDIT>(id,a,&mut slots[2],true) {
                     let mut zs=cursor::<KEYS>(sz,id,full,None,&mut slots[3]);
-                    while let Some((_,z))=zs.take(id,a,&mut slots[3],false) { emit(); z.release(a); }
+                    while let Some((_,z))=zs.take::<AUDIT>(id,a,&mut slots[3],false) { emit(); z.release(a); }
                 }
                 y.release(a);
             }
             x.release(a);
         }
+        if AUDIT {let (all,skipped,dead)=WRITES.replace((0,0,0));println!("boundaries={all} unbuilt={skipped} dead={dead}");}
         return n;
     }
     struct Frame<'a> { cursor:Cursor<'a>, path:Option<(V,usize)> }
@@ -1424,7 +1437,7 @@ pub fn walker_ladder<const KEYS: bool, const FRAMES: bool, const CELLS: bool>(
             if CELLS { eval.push_read(cell); eval.restore(mark); }
             else { old.release(a); }
         }
-        let Some((child,v))=frame.cursor.take(id,a,&mut slots[l],l==2) else {stack.pop();continue};
+        let Some((child,v))=frame.cursor.take::<AUDIT>(id,a,&mut slots[l],l==2) else {stack.pop();continue};
         let mark=eval.undo.len();
         if CELLS {
             if l!=2 {
