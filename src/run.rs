@@ -638,6 +638,8 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
             if level == cells.len() {
                 result = Some(then(eval, mode));
             } else {
+                #[cfg(feature="visits")]
+                if root.level()==level {root.record();}
                 let cell = eval.maps[cells.start + level];
                 let (state, cached) = mode.enter(memo, root.key(), level, eval);
                 let mut borrowed = None;

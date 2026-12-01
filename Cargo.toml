@@ -10,3 +10,6 @@ description = "Hybrid symbolic and concrete binary relations with fused, user-co
 [dependencies]
 smallvec = "1"
 ahash = "0.8"
+
+[features]
+visits = []
