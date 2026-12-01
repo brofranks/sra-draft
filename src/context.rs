@@ -27,14 +27,16 @@ pub mod index;
 pub struct AlgebraId {
     context: u64,
     index: usize,
-    keyed: bool,
 }
+
+// A Vec of nonzero-sized algebra entries cannot reach this position.
+const KEYED: usize = 1 << (usize::BITS - 1);
 
 impl AlgebraId {
     /// Selects an exact-key index on explicitly supplied one-word values.
     pub fn keyed(self) -> Self {
         Self {
-            keyed: true,
+            index: self.index | KEYED,
             ..self
         }
     }
@@ -42,13 +44,14 @@ impl AlgebraId {
     /// The scalar root namespace, independent of index placement.
     pub fn namespace(self) -> Self {
         Self {
-            keyed: false,
+            index: self.index & !KEYED,
             ..self
         }
     }
 
+    /// Whether this occurrence selects explicit-key storage.
     pub fn is_keyed(self) -> bool {
-        self.keyed
+        self.index & KEYED != 0
     }
 }
 
@@ -273,7 +276,6 @@ impl Context {
             .position(|(b, alg)| *b == backend && alg.sort() == sort)
             .map(|index| AlgebraId {
                 context: self.sorts().id(),
-                keyed: false,
                 index,
             })
     }
@@ -307,7 +309,6 @@ impl Context {
         data.algebras.push((backend, Arc::from(alg)));
         AlgebraId {
             context: data.sorts.id(),
-            keyed: false,
             index,
         }
     }
@@ -341,16 +342,26 @@ impl Context {
     /// bound to another backend, the context is shared when binding a new
     /// field, or [`Self::bind`] rejects the backend or sort.
     pub fn bind_field(&mut self, accessor: FuncDecl, name: &str) -> AlgebraId {
+        self.bind_placement(accessor, name, false)
+    }
+
+    /// Binds a named scalar field to the supplied backend with keyed storage.
+    pub fn bind_keyed_field(&mut self, accessor: FuncDecl, name: &str) -> AlgebraId {
+        self.bind_placement(accessor, name, true)
+    }
+
+    fn bind_placement(&mut self, accessor: FuncDecl, name: &str, keyed: bool) -> AlgebraId {
         let sort = self.field_sort(accessor);
         if let Some(&id) = self.data.fields.get(&accessor) {
-            let backend = self.data.algebras[id.index].0;
+            let backend = self.data.algebras[id.namespace().index].0;
             assert!(
-                &*self.data.backends[backend].0 == name,
+                &*self.data.backends[backend].0 == name && id.is_keyed() == keyed,
                 "field is already bound to a different backend"
             );
             return id;
         }
         let id = self.bind(name, sort);
+        let id = if keyed { id.keyed() } else { id };
         self.data_mut().fields.insert(accessor, id);
         id
     }
@@ -366,7 +377,7 @@ impl Context {
             id.context == self.data.sorts.id(),
             "algebra belongs to another context"
         );
-        &*self.data.algebras[id.index].1
+        &*self.data.algebras[id.namespace().index].1
     }
 
     /// The predicate adopting the owned reference to `function` in `algebra`.
