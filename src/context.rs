@@ -27,6 +27,29 @@ pub mod index;
 pub struct AlgebraId {
     context: u64,
     index: usize,
+    keyed: bool,
+}
+
+impl AlgebraId {
+    /// Selects an exact-key index on explicitly supplied one-word values.
+    pub fn keyed(self) -> Self {
+        Self {
+            keyed: true,
+            ..self
+        }
+    }
+
+    /// The scalar root namespace, independent of index placement.
+    pub fn namespace(self) -> Self {
+        Self {
+            keyed: false,
+            ..self
+        }
+    }
+
+    pub fn is_keyed(self) -> bool {
+        self.keyed
+    }
 }
 
 struct ContextData {
@@ -250,6 +273,7 @@ impl Context {
             .position(|(b, alg)| *b == backend && alg.sort() == sort)
             .map(|index| AlgebraId {
                 context: self.sorts().id(),
+                keyed: false,
                 index,
             })
     }
@@ -283,6 +307,7 @@ impl Context {
         data.algebras.push((backend, Arc::from(alg)));
         AlgebraId {
             context: data.sorts.id(),
+            keyed: false,
             index,
         }
     }
@@ -348,7 +373,7 @@ impl Context {
     fn adopt(&self, algebra: AlgebraId, function: Function) -> Predicate {
         Predicate {
             cx: self.clone(),
-            algebra,
+            algebra: algebra.namespace(),
             function,
         }
     }

@@ -194,8 +194,62 @@ thread_local! {
     static APPLY: Cell<Scratch> = Cell::default();
 }
 
-type Layout = [(usize, Arc<dyn Algebra>)];
-type State = Dag<Id, Node, Id>;
+type Layout = [(usize, Arc<dyn Algebra>, bool)];
+type State = Dag<Id, Stored, Id>;
+
+const HASH: bool = true;
+const LEAF: bool = false;
+const GROUP: bool = false;
+const FLAT: bool = false;
+
+type Child = (Id, Node);
+pub enum Ground {
+    Keys(Box<[u64]>, Option<ahash::AHashMap<u64, Child>>),
+    Leaf(Box<[u64]>),
+}
+
+impl Ground {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Keys(keys, _) | Self::Leaf(keys) => keys.len(),
+        }
+    }
+    pub fn scan(&self) -> bool {
+        match self {
+            Self::Leaf(keys) => !GROUP || keys.len() == 1,
+            Self::Keys(..) => FLAT,
+        }
+    }
+    pub fn lookup(&self, k: u64) -> Option<Option<Child>> {
+        match self {
+            Self::Keys(_, Some(m)) => Some(m.get(&k).copied()),
+            Self::Leaf(keys) => Some(
+                keys.binary_search(&k)
+                    .ok()
+                    .map(|_| (Id::TRUE, Node::TERMINAL)),
+            ),
+            Self::Keys(_, None) => None,
+        }
+    }
+}
+struct Stored {
+    head: Node,
+    ground: std::sync::OnceLock<Arc<Ground>>,
+}
+impl Stored {
+    fn new(head: Node) -> Self {
+        Self {
+            head,
+            ground: Default::default(),
+        }
+    }
+}
+impl std::ops::Deref for Stored {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.head
+    }
+}
 
 /// One owned partition per released node, batched by bound algebra.
 #[derive(Default)]
@@ -203,7 +257,7 @@ struct Batches<'a>(Map<usize, (&'a dyn Algebra, Vec<Function>)>);
 
 impl<'a> Batches<'a> {
     fn push(&mut self, layout: &'a Layout, node: &Node) {
-        let (id, algebra) = &layout[node.level as usize];
+        let (id, algebra, _) = &layout[node.level as usize];
         let (_, roots) = self
             .0
             .entry(*id)
@@ -252,14 +306,14 @@ impl State {
             |node, edges| (node.level, node.partition, edges) == (level, f, children),
             || {
                 partition.f = None;
-                Node {
+                Stored::new(Node {
                     level,
                     partition: f,
                     hole: children
                         .iter()
                         .position(|&child| child == Id::FALSE)
                         .map_or(u32::MAX, |i| i as u32),
-                }
+                })
             },
             children,
         );
@@ -425,7 +479,11 @@ impl Store {
     pub fn new(layout: Box<Layout>, nodes: usize, edges: usize) -> Self {
         Self {
             layout,
-            shared: Shared::new(Dag::with_capacity(nodes, edges, [Node::TERMINAL; 2])),
+            shared: Shared::new(Dag::with_capacity(
+                nodes,
+                edges,
+                [Node::TERMINAL; 2].map(Stored::new),
+            )),
         }
     }
 
@@ -444,7 +502,7 @@ impl Store {
         if id.is_constant() {
             Node::TERMINAL
         } else {
-            *self.read().node(id).value
+            self.read().node(id).head
         }
     }
 
@@ -452,7 +510,28 @@ impl Store {
     pub fn child(&self, id: Id, class: u32) -> (Id, Node) {
         let state = self.read();
         let child = state.node(id).edges[class as usize];
-        (child, *state.node(child).value)
+        (child, state.node(child).head)
+    }
+
+    pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Ground) -> T) -> Option<T> {
+        self.read().node(id).ground.get().map(|g| f(g))
+    }
+
+    pub fn ground_point(&self, id: Id, pos: usize) -> (u64, Child) {
+        let state = self.read();
+        let node = state.node(id);
+        match &**node.ground.get().unwrap() {
+            Ground::Leaf(keys) => (keys[pos], (Id::TRUE, Node::TERMINAL)),
+            Ground::Keys(keys, Some(map)) => (keys[pos], map[&keys[pos]]),
+            Ground::Keys(keys, None) => {
+                let k = keys[pos];
+                let class = self.layout[node.level as usize]
+                    .1
+                    .evaluate(node.partition, &[k]);
+                let child = node.edges[class as usize];
+                (k, (child, state.node(child).head))
+            }
+        }
     }
 
     /// The borrowed predicate and child of a single attached case at `level`.
@@ -474,7 +553,7 @@ impl Store {
     pub fn contains(&self, mut root: Id, mut words: &[u64]) -> bool {
         let state = self.read();
         let mut node = state.node(root);
-        for (i, (_, algebra)) in self.layout.iter().enumerate() {
+        for (i, (_, algebra, _)) in self.layout.iter().enumerate() {
             let sort = algebra.sort();
             let value = words
                 .split_off(..sort.words())
@@ -531,7 +610,7 @@ impl Store {
                     (id, next) = (edges[i], 0);
                     continue;
                 }
-                *node.value
+                node.head
             };
             let level = node.level as usize;
             let algebra = &*self.layout[level].1;
@@ -582,6 +661,7 @@ impl Store {
         level: usize,
         default: Id,
         len: usize,
+        keys: Option<&[u64]>,
         build: impl FnOnce(&dyn Algebra, &mut Build) -> Function,
     ) -> Id {
         let algebra = &*self.layout[level].1;
@@ -591,6 +671,33 @@ impl Store {
         s.slots
             .extend(s.labels.iter().map(|&i| s.children[i as usize]));
         let id = self.branch(level, f, &s.slots);
+        if let Some(keys) = keys
+            && self.layout[level].2
+            && !id.is_constant()
+        {
+            let state = self.read();
+            let node = state.node(id);
+            // A reduced level has no node to annotate.
+            if node.level as usize == level {
+                node.ground.get_or_init(|| {
+                    let g = if LEAF && level + 1 == self.layout.len() {
+                        Ground::Leaf(keys.into())
+                    } else {
+                        let map = HASH.then(|| {
+                            keys.iter()
+                                .zip(&s.key_labels)
+                                .map(|(&k, &label)| {
+                                    let child = s.children[label as usize];
+                                    (k, (child, state.node(child).head))
+                                })
+                                .collect()
+                        });
+                        Ground::Keys(keys.into(), map)
+                    };
+                    Arc::new(g)
+                });
+            }
+        }
         BUILD.set(s);
         id
     }
@@ -611,7 +718,7 @@ impl Store {
         default: Id,
         cases: impl ExactSizeIterator<Item = (Function, Id)>,
     ) -> Id {
-        self.build(level, default, cases.len(), |algebra, s| {
+        self.build(level, default, cases.len(), None, |algebra, s| {
             // Explicit default cases keep label zero so they still take
             // part in overlap checking.
             for (predicate, child) in cases {
@@ -636,14 +743,20 @@ impl Store {
         keys: &[u64],
         children: impl ExactSizeIterator<Item = Id>,
     ) -> Id {
-        self.build(level, Id::FALSE, children.len(), |algebra, s| {
-            for child in children {
-                assert!(child != Id::FALSE, "values require nonempty continuations");
-                let label = s.label(child);
-                s.key_labels.push(label);
-            }
-            algebra.values(0, keys, &s.key_labels, &mut s.labels, &mut s.values)
-        })
+        self.build(
+            level,
+            Id::FALSE,
+            children.len(),
+            Some(keys),
+            |algebra, s| {
+                for child in children {
+                    assert!(child != Id::FALSE, "values require nonempty continuations");
+                    let label = s.label(child);
+                    s.key_labels.push(label);
+                }
+                algebra.values(0, keys, &s.key_labels, &mut s.labels, &mut s.values)
+            },
+        )
     }
 
     /// Returns the set `op(a, b)`, where `AndNot` is `a` minus `b`.

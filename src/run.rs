@@ -167,7 +167,7 @@ impl<'c> Run<'c> {
             // holds no counted reference.
             self.cx.resolve(slot.algebra);
             Cell {
-                algebra: slot.algebra,
+                algebra: slot.algebra.namespace(),
                 value: Value::Fn(Function::TRUE),
                 reads: 0,
                 borrowed: false,
@@ -600,6 +600,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         /// The undo mark of the cell being explored.
         mark: usize,
         dead: bool,
+        points: Option<(usize, usize)>,
     }
     let mut frames: Vec<Frame<'_, M>> = Vec::new();
     let mut next = Some((source.residual(), 0));
@@ -641,24 +642,32 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         slot: None,
                         mark: 0,
                         dead: true,
+                        points: None,
                     });
                     next = Some((child, level + 1));
                     continue;
                 } else {
-                    let slot = eval.open;
-                    if slot == eval.refine.len() {
-                        eval.refine.push(Refine::default());
-                    }
-                    eval.open += 1;
                     let (algebra, function) = eval.root(cell);
-                    root.refine(algebra, function, &mut eval.refine[slot]);
+                    let points = root.points(root.foreign(algebra), function.is_t());
+                    let slot = if points.is_none() {
+                        let slot = eval.open;
+                        if slot == eval.refine.len() {
+                            eval.refine.push(Refine::default());
+                        }
+                        eval.open += 1;
+                        root.refine(algebra, function, &mut eval.refine[slot]);
+                        Some(slot)
+                    } else {
+                        None
+                    };
                     frames.push(Frame {
                         cell,
                         level,
                         state,
                         root,
                         sum: Some(mode.sum()),
-                        slot: Some(slot),
+                        slot,
+                        points: points.map(|n| (0, n)),
                         mark: 0,
                         dead: eval.cells[cell].reads == 1 && !mode.needs(cell),
                     });
@@ -670,7 +679,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         };
         if let Some(flow) = result.take() {
             eval.push_read(frame.cell);
-            if frame.slot.is_none() {
+            if frame.slot.is_none() && frame.points.is_none() {
                 let f = frames.pop().unwrap();
                 let flow = flow.map_continue(|value| match f.sum {
                     Some(mut sum) => {
@@ -690,7 +699,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     mode.push(frame.sum.as_mut().unwrap(), frame.cell, value)
                 }
                 ControlFlow::Break(b) => {
-                    eval.open -= 1;
+                    eval.open -= usize::from(frame.slot.is_some());
                     let f = frames.pop().unwrap();
                     result = Some(mode.exit(memo, f.level, f.state, eval, ControlFlow::Break(b)));
                     continue;
@@ -701,28 +710,50 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         let cx = eval.cx;
         let algebra = cx.resolve(eval.cells[frame.cell].algebra);
         loop {
-            let scratch = &mut eval.refine[frame.slot.unwrap()];
-            // Borrowable shortcuts have no reference to retain during selection.
-            let Some(child) = frame.root.next(algebra, scratch) else {
-                break;
+            let (child, point, alias, incoming) = if let Some((pos, end)) = &mut frame.points {
+                if pos == end {
+                    break;
+                }
+                let (k, child) = frame.root.point(*pos);
+                *pos += 1;
+                let incoming = eval.root(frame.cell).1;
+                if !incoming.is_t() && algebra.evaluate(incoming, &[k]) == 0 {
+                    continue;
+                }
+                (child, Some(k), None, incoming)
+            } else {
+                let scratch = &mut eval.refine[frame.slot.unwrap()];
+                let Some(child) = frame.root.next(algebra, scratch) else {
+                    break;
+                };
+                (
+                    child,
+                    scratch.point,
+                    if frame.dead {
+                        None
+                    } else {
+                        algebra.alias(scratch)
+                    },
+                    scratch.p,
+                )
             };
             if !frame.dead {
-                let mark = if let Some(f) = algebra.alias(scratch) {
+                let mark = if let Some(f) = alias {
                     let mark = eval.undo.len();
-                    if f != scratch.p && !eval.sources.contains(source) {
+                    if f != incoming && !eval.sources.contains(source) {
                         eval.sources.push(source.clone());
                     }
-                    if let Some(k) = scratch.point {
+                    if let Some(k) = point {
                         // The input restriction stays in undo, or the source owns f.
                         eval.assign(frame.cell, Value::Known(k, f), true, usize::MAX);
-                    } else if f != scratch.p {
+                    } else if f != incoming {
                         eval.assign(frame.cell, Value::Fn(f), true, usize::MAX);
                     }
                     Some(mark)
-                } else if let Some(k) = scratch.point {
+                } else if let Some(k) = point {
                     eval.tighten(frame.cell, Value::Point(k, OnceLock::new()))
                 } else {
-                    let p = algebra.cell(scratch);
+                    let p = algebra.cell(&mut eval.refine[frame.slot.unwrap()]);
                     eval.tighten(frame.cell, Value::Fn(p))
                 };
                 let Some(mark) = mark else {
@@ -739,7 +770,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         }
         if next.is_none() {
             let f = frames.pop().unwrap();
-            eval.open -= 1;
+            eval.open -= usize::from(f.slot.is_some());
             let out = mode.finish_sum(f.sum.unwrap());
             result = Some(mode.exit(memo, f.level, f.state, eval, ControlFlow::Continue(out)));
         }

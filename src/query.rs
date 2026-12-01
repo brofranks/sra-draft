@@ -98,8 +98,12 @@ fn connect(
         if slots[a].fixed && slots[b].fixed {
             // Layout sharing preserves structural equality but cannot remove
             // this compatibility check.
-            assert_eq!(
-                slots[a].algebra, slots[b].algebra,
+            if slots[a].algebra.is_keyed() && !slots[b].algebra.is_keyed() {
+                slots[a].algebra = slots[b].algebra;
+            }
+            assert!(
+                slots[a].algebra.namespace() == slots[b].algebra.namespace()
+                    || slots[b].algebra.is_keyed(),
                 "query variable uses incompatible algebras"
             );
         }
