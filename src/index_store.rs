@@ -562,6 +562,14 @@ impl Store {
         (child, state.node(child).head)
     }
 
+    pub fn scans_level(&self, level: usize) -> bool {
+        if level + 1 == self.layout.len() {
+            LEAF
+        } else {
+            FLAT
+        }
+    }
+
     pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Ground) -> T) -> Option<T> {
         self.read().node(id).ground.get().map(|g| f(g))
     }
