@@ -355,6 +355,21 @@ pub struct Residual<'a> {
     node: Node,
 }
 
+/// Groups exact hits by canonical child in first-member order.
+#[derive(Default)]
+pub struct SetScan {
+    members: Vec<u64>,
+    groups: Vec<((Id, Node), smallvec::SmallVec<[u64; 2]>)>,
+    seen: ahash::AHashMap<Id, usize>,
+    pos: usize,
+}
+
+impl SetScan {
+    pub fn keys(&self) -> &[u64] {
+        &self.groups[self.pos - 1].1
+    }
+}
+
 pub struct Scan<'a> {
     view: Option<Arc<Ground>>,
     pub len: usize,
@@ -490,6 +505,38 @@ impl<'a> Residual<'a> {
         }).flatten();
         assert!(!foreign || scan.is_some(),"cross-algebra restrictions require an explicit finite keyed node");
         scan
+    }
+
+    pub fn refine_set(self, algebra: AlgebraId, p: Function, dead: bool, scan: &mut SetScan) -> bool {
+        if p.is_constant() || self.foreign(algebra) || !self.index.algebra(self.level()).is_keyed() {
+            return false;
+        }
+        let Some(view) = self.index.store.ground_view(self.id) else { return false };
+        if !self.index.cx.resolve(algebra).bounded_members(p, view.len(), &mut scan.members) {
+            return false;
+        }
+        scan.groups.clear();
+        scan.seen.clear();
+        scan.pos = 0;
+        for &k in &scan.members {
+            let Some(hit) = view.lookup(k) else { return false };
+            let Some(child) = hit else { continue };
+            let n = scan.groups.len();
+            let index = *scan.seen.entry(child.0).or_insert(n);
+            if index == n {
+                scan.groups.push((child, smallvec::SmallVec::new()));
+            }
+            if !dead {
+                scan.groups[index].1.push(k);
+            }
+        }
+        true
+    }
+
+    pub fn next_set(self, scan: &mut SetScan) -> Option<(Self, &[u64], bool)> {
+        let &((id, node), ref keys) = scan.groups.get(scan.pos)?;
+        scan.pos += 1;
+        Some((Self { id, node, ..self }, keys, keys.len() == scan.members.len()))
     }
 
     /// Retains canonical class headers for a partition sweep.

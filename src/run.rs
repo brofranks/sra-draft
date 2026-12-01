@@ -136,7 +136,7 @@ pub struct Run<'c> {
     /// A level keeps its refinement suspended while its children run, so each
     /// open level owns the buffer at its slot until it closes. Buffers stay in
     /// place and keep their allocations across levels.
-    refine: Vec<Refine>,
+    refine: Vec<(Refine, crate::index::SetScan)>,
     /// The number of buffers in `refine` owned by open levels.
     open: usize,
 }
@@ -600,6 +600,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         /// The undo mark of the cell being explored.
         mark: usize,
         dead: bool,
+        by_set: bool,
         classes: Option<Arc<crate::index_store::Ground>>,
         points: Option<crate::index::Scan<'a>>,
     }
@@ -689,6 +690,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         slot: None,
                         mark: borrowed.unwrap_or(0),
                         dead: borrowed.is_none(),
+                        by_set: false,
                         classes: None,
                         points: None,
                     });
@@ -698,14 +700,20 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     let (algebra, function) = eval.root(cell);
                     let points = root.points(root.foreign(algebra), function.is_t());
                     let dead = eval.cells[cell].reads == 1 && !mode.needs(cell);
+                    let mut by_set = false;
                     let slot = if points.is_none() {
                         let slot = eval.open;
                         if slot == eval.refine.len() {
-                            eval.refine.push(Refine::default());
+                            eval.refine.push(Default::default());
                         }
                         eval.open += 1;
-                        eval.refine[slot].ids_only = dead;
-                        root.refine(algebra, function, &mut eval.refine[slot]);
+                        let (scratch, scan) = &mut eval.refine[slot];
+                        scratch.p = function;
+                        by_set = root.refine_set(algebra, function, dead, scan);
+                        if !by_set {
+                            scratch.ids_only = dead;
+                            root.refine(algebra, function, scratch);
+                        }
                         Some(slot)
                     } else {
                         None
@@ -717,7 +725,8 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         root,
                         sum: Some(mode.sum()),
                         slot,
-                        classes:slot.and_then(|_|root.classes()),
+                        by_set,
+                        classes:slot.filter(|_| !by_set).and_then(|_|root.classes()),
                         points,
                         mark: 0,
                         dead,
@@ -774,7 +783,11 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     incoming,
                 )
             } else {
-                let scratch = &mut eval.refine[frame.slot.unwrap()];
+                let (scratch, scan) = &mut eval.refine[frame.slot.unwrap()];
+                if frame.by_set {
+                    let Some((child, keys, all)) = frame.root.next_set(scan) else { break };
+                    (child, (keys.len() == 1).then(|| keys[0]), all.then_some(scratch.p), scratch.p)
+                } else {
                 let Some(child) = frame.root.next_cached(algebra, scratch,frame.classes.as_deref()) else {
                     break;
                 };
@@ -788,6 +801,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     },
                     scratch.p,
                 )
+                }
             };
             if !frame.dead {
                 let mark = if let Some(f) = alias {
@@ -805,7 +819,8 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 } else if let Some(k) = point {
                     eval.tighten(frame.cell, Value::Point(k, OnceLock::new()))
                 } else {
-                    let p = algebra.cell(&mut eval.refine[frame.slot.unwrap()]);
+                    let (scratch, scan) = &mut eval.refine[frame.slot.unwrap()];
+                    let p = if frame.by_set { algebra.set(scan.keys()) } else { algebra.cell(scratch) };
                     eval.tighten(frame.cell, Value::Fn(p))
                 };
                 let Some(mark) = mark else {

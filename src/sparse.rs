@@ -1249,6 +1249,36 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
         })
     }
 
+    fn bounded_members(&self, p: Function, limit: usize, out: &mut Vec<u64>) -> bool {
+        out.clear();
+        if p.is_constant() || self.sort.words() != 1 {
+            return false;
+        }
+        let state = self.store.shared.read(self.store.threads);
+        let node = state.node(p);
+        let l = self.l;
+        // Each stored pair of transitions contributes at least one key.
+        if node.edges.len() / l.stride() / 2 > limit {
+            return false;
+        }
+        let mut start = (node.initial == 1).then_some(0u64);
+        let mut append = |lo: u64, hi: u128| {
+            if hi - u128::from(lo) > (limit - out.len()) as u128 {
+                return false;
+            }
+            out.extend(lo..=(hi - 1) as u64);
+            true
+        };
+        for (key, label) in entries(l, &node) {
+            let k = l.key_words(&key)[0];
+            if let Some(lo) = start && !append(lo, k.into()) {
+                return false;
+            }
+            start = (label == 1).then_some(k);
+        }
+        start.is_none_or(|lo| append(lo, 1u128 << self.sort.width()))
+    }
+
     /// A cursor over the members of `p`, holding its own reference to the root
     /// until dropped.
     ///
