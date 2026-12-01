@@ -60,6 +60,7 @@ pub struct Node {
     pub partition: Function,
     pub grouped: bool,
     pub leaf: Leaf,
+    pub one_child: bool,
     /// The class that leads to the empty set, or `u32::MAX`.
     pub hole: u32,
 }
@@ -70,6 +71,7 @@ impl Node {
         partition: Function::FALSE,
         grouped: false,
         leaf: Leaf::Absent,
+        one_child: false,
         hole: u32::MAX,
     };
 }
@@ -370,7 +372,8 @@ impl State {
                     level,
                     partition: f,
                     grouped: false,
-        leaf: Leaf::Absent,
+                    leaf: Leaf::Absent,
+                    one_child: children.len() == 2 && children.contains(&Id::FALSE),
                     hole: children
                         .iter()
                         .position(|&child| child == Id::FALSE)

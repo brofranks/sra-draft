@@ -515,7 +515,7 @@ impl<'a> Residual<'a> {
 
     /// Groups a bounded Boolean support into the children it reaches.
     pub fn refine_set(&self, algebra: AlgebraId, p: Function, dead: bool, scan: &mut SetScan) -> bool {
-        if p.is_constant() || self.foreign(algebra) || !self.index.algebra(self.level()).is_keyed() {
+        if p.is_constant() || self.node.one_child || self.foreign(algebra) || !self.index.algebra(self.level()).is_keyed() {
             return false;
         }
         let Some(view) = self.index.store.ground_view(self.id) else { return false };
@@ -523,10 +523,9 @@ impl<'a> Residual<'a> {
             Ground::Keys(_, _, classes, _) => classes.len(),
             Ground::Leaf(_) => 2,
         };
-        let accepting = classes - usize::from(self.node.hole != u32::MAX);
         // A one-child sweep needs no grouping. Otherwise budget two member
         // lookups per class (including the hole), bounded by the key count.
-        if accepting <= 1 || !self.index.cx.resolve(algebra)
+        if !self.index.cx.resolve(algebra)
             .bounded_members(p, view.len().min(classes.saturating_mul(2)), &mut scan.members) {
             return false;
         }
