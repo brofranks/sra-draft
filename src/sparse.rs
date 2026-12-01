@@ -1111,7 +1111,7 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
                 // Selection is asked once per class. Declined boundaries are discarded.
                 // Accepted intervals toggle each group at increasing nonzero keys.
                 let mut write = |class, key: L::Key<'_>, value| {
-                    if let Some(transitions) = groups.group(class, 0, select) {
+                    if let Some(transitions) = groups.group(class, 0, select) && !scratch.ids_only {
                         l.push(transitions, key, value);
                     }
                 };
@@ -1192,7 +1192,7 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
         let i = scratch.position.unwrap();
         let single = scratch.groups.reached() == 1;
         let (class, initial, transitions) = scratch.groups.selected(i)?;
-        scratch.point = if single {
+        scratch.point = if scratch.ids_only { None } else if single {
             scratch.shortcuts[0]
         } else if scratch.identity {
             scratch.shortcuts[class as usize]

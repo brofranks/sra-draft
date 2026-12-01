@@ -600,6 +600,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         /// The undo mark of the cell being explored.
         mark: usize,
         dead: bool,
+        classes: Option<Arc<crate::index_store::Ground>>,
         points: Option<crate::index::Scan<'a>>,
     }
     #[inline(always)]
@@ -616,7 +617,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         });
         mode.exit(memo, level, state, eval, flow)
     }
-    let mut frames: Vec<Frame<'_, M>> = Vec::new();
+    let mut frames = smallvec::SmallVec::<[Frame<'_, M>; 2]>::new();
     let key = cells
         .clone()
         .next()
@@ -688,6 +689,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         slot: None,
                         mark: borrowed.unwrap_or(0),
                         dead: borrowed.is_none(),
+                        classes: None,
                         points: None,
                     });
                     next = Some((child, level + 1));
@@ -695,12 +697,14 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 } else {
                     let (algebra, function) = eval.root(cell);
                     let points = root.points(root.foreign(algebra), function.is_t());
+                    let dead = eval.cells[cell].reads == 1 && !mode.needs(cell);
                     let slot = if points.is_none() {
                         let slot = eval.open;
                         if slot == eval.refine.len() {
                             eval.refine.push(Refine::default());
                         }
                         eval.open += 1;
+                        eval.refine[slot].ids_only = dead;
                         root.refine(algebra, function, &mut eval.refine[slot]);
                         Some(slot)
                     } else {
@@ -713,9 +717,10 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         root,
                         sum: Some(mode.sum()),
                         slot,
+                        classes:slot.and_then(|_|root.classes()),
                         points,
                         mark: 0,
-                        dead: eval.cells[cell].reads == 1 && !mode.needs(cell),
+                        dead,
                     });
                 }
             }
@@ -770,7 +775,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 )
             } else {
                 let scratch = &mut eval.refine[frame.slot.unwrap()];
-                let Some(child) = frame.root.next(algebra, scratch) else {
+                let Some(child) = frame.root.next_cached(algebra, scratch,frame.classes.as_deref()) else {
                     break;
                 };
                 (

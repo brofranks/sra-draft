@@ -346,6 +346,8 @@ impl Groups {
 /// per nesting level and reuse it across sibling refinements.
 #[derive(Debug)]
 pub struct Refine {
+    /// Only selected class IDs will be consumed for this refinement.
+    pub ids_only: bool,
     /// The partition being refined.
     pub f: Function,
     /// The restriction being refined by.
@@ -374,6 +376,7 @@ pub struct Refine {
 impl Default for Refine {
     fn default() -> Self {
         Self {
+            ids_only:false,
             f: Function::FALSE,
             p: Function::FALSE,
             class: 0,
