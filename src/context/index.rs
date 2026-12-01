@@ -356,6 +356,7 @@ pub struct Residual<'a> {
 }
 
 pub struct Scan<'a> {
+    view: Option<Arc<Ground>>,
     pub len: usize,
     pos: usize,
     first: Option<(u64, Residual<'a>)>,
@@ -367,7 +368,11 @@ impl<'a> Scan<'a> {
         }
         let pos = self.pos;
         self.pos += 1;
-        Some(self.first.take().unwrap_or_else(|| root.point(pos)))
+        Some(self.first.take().unwrap_or_else(|| {
+            if let Some(view)=&self.view && let Some((k,(id,node)))=view.direct(pos){
+                (k,Residual{id,node,..root})
+            } else {root.point(pos)}
+        }))
     }
 }
 
@@ -473,29 +478,33 @@ impl<'a> Residual<'a> {
 
     /// An explicit-key iteration, if this finite node admits it.
     pub fn points(self, foreign: bool, full: bool) -> Option<Scan<'a>> {
-        if (!foreign && self.node.grouped)
-            || !self.index.algebra(self.level()).is_keyed()
-            || (!foreign && !(full && self.index.store.scans_level(self.level())))
-        {
+        if !foreign && (self.node.grouped || !full) || !self.index.algebra(self.level()).is_keyed(){
             return None;
         }
-        let n = self
-            .with_ground(|g| {
-                (foreign || (full && g.scan())).then(|| Scan {
-                    pos: 0,
-                    len: g.len(),
-                    // Copy the first result while classification still holds admission.
-                    first: g
-                        .direct(0)
-                        .map(|(k, (id, node))| (k, Self { id, node, ..self })),
-                })
+        let scan=self.index.store.with_ground(self.id, |g|{
+            (foreign || g.scan()).then(||Scan{
+                len:g.len(),pos:0,
+                view:(g.len()>1).then(|| Arc::clone(g)),
+                first:g.direct(0).map(|(k,(id,node))|(k,Self{id,node,..self})),
             })
-            .flatten();
-        assert!(
-            !foreign || n.is_some(),
-            "cross-algebra restrictions require an explicit finite keyed node"
-        );
-        n
+        }).flatten();
+        assert!(!foreign || scan.is_some(),"cross-algebra restrictions require an explicit finite keyed node");
+        scan
+    }
+
+    /// Retains canonical class headers for a partition sweep.
+    pub fn classes(self)->Option<Arc<Ground>> {
+        (!self.node.grouped && self.index.algebra(self.level()).is_keyed()
+            && self.level()+1 < self.index.arity()).then(||self.index.store.ground_view(self.id)).flatten()
+    }
+
+    pub fn next_cached(self, a:&dyn Algebra, scratch:&mut Refine, view:Option<&Ground>)->Option<Self>{
+        if let Some(Ground::Keys(_,_,classes,_))=view {
+            scratch.point=None;
+            let (i,_)=a.advance(scratch,&mut |i|i!=self.node.hole,false)?;
+            let (id,node)=classes[i as usize];
+            Some(Self{id,node,..self})
+        }else{self.next(a,scratch)}
     }
 
     pub fn singleton(self, n: usize, algebra: AlgebraId) -> Option<Function> {

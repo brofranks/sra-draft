@@ -206,18 +206,18 @@ const FLAT: bool = false;
 
 type Child = (Id, Node);
 pub enum Ground {
-    Keys(Box<[u64]>, Option<ahash::AHashMap<u64, Child>>),
+    Keys(Box<[u64]>, Option<ahash::AHashMap<u64, Child>>, Box<[Child]>, Option<Box<[Child]>>),
     Leaf(Box<[u64]>),
 }
 
 impl Ground {
     fn keys(&self) -> &[u64] {
         match self {
-            Self::Keys(keys, _) | Self::Leaf(keys) => keys,
+            Self::Keys(keys, ..) | Self::Leaf(keys) => keys,
         }
     }
 
-    fn new(keys: Box<[u64]>, last: bool, child: impl Fn(usize, u64) -> Child) -> Arc<Self> {
+    fn new(keys: Box<[u64]>, last: bool, classes: impl FnOnce() -> Box<[Child]>, child: impl Fn(usize, u64) -> Child) -> Arc<Self> {
         Arc::new(if LEAF && last {
             Self::Leaf(keys)
         } else {
@@ -227,37 +227,41 @@ impl Ground {
                     .map(|(i, &k)| (k, child(i, k)))
                     .collect()
             });
-            Self::Keys(keys, map)
+            let classes=classes();
+            let accepted=classes.iter().filter(|(id,_)|*id!=Id::FALSE).count();
+            let ordered=(accepted==keys.len()).then(|| keys.iter().enumerate().map(|(i,&k)|child(i,k)).collect());
+            Self::Keys(keys, map, classes, ordered)
         })
     }
 
     pub fn len(&self) -> usize {
         match self {
-            Self::Keys(keys, _) | Self::Leaf(keys) => keys.len(),
+            Self::Keys(keys, ..) | Self::Leaf(keys) => keys.len(),
         }
     }
     pub fn scan(&self) -> bool {
         match self {
             Self::Leaf(keys) => !GROUP || keys.len() == 1,
-            Self::Keys(..) => FLAT,
+            Self::Keys(_,_,_,ordered) => ordered.is_some(),
         }
     }
     pub fn direct(&self, pos: usize) -> Option<(u64, Child)> {
         match self {
             Self::Leaf(keys) => Some((keys[pos], (Id::TRUE, Node::TERMINAL))),
-            Self::Keys(keys, Some(m)) => Some((keys[pos], m[&keys[pos]])),
-            Self::Keys(_, None) => None,
+            Self::Keys(keys,_,_,Some(rows)) => Some((keys[pos], rows[pos])),
+            Self::Keys(keys, Some(m), ..) => Some((keys[pos], m[&keys[pos]])),
+            Self::Keys(_, None, ..) => None,
         }
     }
     pub fn lookup(&self, k: u64) -> Option<Option<Child>> {
         match self {
-            Self::Keys(_, Some(m)) => Some(m.get(&k).copied()),
+            Self::Keys(_, Some(m), ..) => Some(m.get(&k).copied()),
             Self::Leaf(keys) => Some(
                 keys.binary_search(&k)
                     .ok()
                     .map(|_| (Id::TRUE, Node::TERMINAL)),
             ),
-            Self::Keys(_, None) => None,
+            Self::Keys(_, None, ..) => None,
         }
     }
 }
@@ -504,7 +508,7 @@ impl State {
                                 ids.push(result.edges[class as usize]);
                                 true
                             });
-                            Ground::new(keys.into(), level as usize + 1 == layout.len(), |i, _| {
+                            Ground::new(keys.into(), level as usize + 1 == layout.len(), || result.edges.iter().map(|&c|(c,self.node(c).summary())).collect(), |i, _| {
                                 (ids[i], self.node(ids[i]).summary())
                             })
                         });
@@ -590,6 +594,10 @@ impl Store {
             .flatten();
         (node.summary(), hit)
     }
+    pub fn ground_view(&self,id:Id)->Option<Arc<Ground>> {
+        self.read().node(id).ground.get().cloned()
+    }
+
     pub fn scans_level(&self, level: usize) -> bool {
         if level + 1 == self.layout.len() {
             LEAF
@@ -598,7 +606,7 @@ impl Store {
         }
     }
 
-    pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Ground) -> T) -> Option<T> {
+    pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Arc<Ground>) -> T) -> Option<T> {
         self.read().node(id).ground.get().map(|g| f(g))
     }
 
@@ -607,8 +615,8 @@ impl Store {
         let node = state.node(id);
         match &**node.ground.get().unwrap() {
             Ground::Leaf(keys) => (keys[pos], (Id::TRUE, Node::TERMINAL)),
-            Ground::Keys(keys, Some(map)) => (keys[pos], map[&keys[pos]]),
-            Ground::Keys(keys, None) => {
+            Ground::Keys(keys, Some(map), ..) => (keys[pos], map[&keys[pos]]),
+            Ground::Keys(keys, None, ..) => {
                 let k = keys[pos];
                 let class = self.layout[node.level as usize]
                     .1
@@ -765,7 +773,7 @@ impl Store {
             // A reduced level has no node to annotate.
             if node.level as usize == level {
                 node.ground.get_or_init(|| {
-                    Ground::new(keys.into(), level + 1 == self.layout.len(), |i, _| {
+                    Ground::new(keys.into(), level + 1 == self.layout.len(), || node.edges.iter().map(|&c|(c,state.node(c).summary())).collect(), |i, _| {
                         let id = s.children[s.key_labels[i] as usize];
                         (id, state.node(id).summary())
                     })
