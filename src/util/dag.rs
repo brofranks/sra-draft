@@ -1529,6 +1529,28 @@ thread_local! {
     static COUNTER: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
+thread_local! {
+    static SINGLE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs an admission ablation for stores created by this thread in `run`.
+///
+/// # Safety
+///
+/// All accesses to every such store, including drops of its read guards,
+/// must stay on this thread for the store's whole lifetime. The exclusive
+/// maintenance policy may use scoped workers on its exclusively held state.
+pub unsafe fn single_thread<T>(run: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SINGLE.set(self.0);
+        }
+    }
+    let _reset = Reset(SINGLE.replace(true));
+    run()
+}
+
 /// This thread's admission counter index, assigned on first use.
 #[inline(always)]
 fn counter_index() -> usize {
@@ -1553,6 +1575,7 @@ pub struct Read<'a, S> {
     /// release inside a call such as `drop` lets a writer take exclusive access.
     store: *const S,
     counter: &'a AtomicU32,
+    single: bool,
 }
 
 // SAFETY: the guard acts as a shared reference to the store and to its counter,
@@ -1581,7 +1604,12 @@ impl<S: Debug> Debug for Read<'_, S> {
 impl<S> Drop for Read<'_, S> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
+        if self.single {
+            self.counter
+                .store(self.counter.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
+        } else {
+            self.counter.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -1592,6 +1620,7 @@ impl<S> Drop for Read<'_, S> {
 /// elected writer runs the store's [`Grow`] policy once every admitted reader
 /// has left. Admission blocks while maintenance is pending.
 pub struct Shared<S> {
+    single: bool,
     /// Completed maintenance passes, used to invalidate caller-held memo tables.
     epoch: AtomicU64,
     /// Process-unique storage incarnation for caller-held memo tables.
@@ -1620,6 +1649,7 @@ impl<S: Grow> Shared<S> {
     /// Wraps a store with a fresh process-unique identity and no admitted readers.
     pub fn new(store: S) -> Self {
         Self {
+            single: SINGLE.get(),
             epoch: AtomicU64::new(0),
             id: fresh_id(),
             requested: AtomicU8::new(0),
@@ -1697,6 +1727,23 @@ impl<S: Grow> Shared<S> {
     /// mutex.
     #[inline(always)]
     pub fn read(&self, cx: S::Cx<'_>) -> Read<'_, S> {
+        if self.single {
+            // Single-thread admission uses ordinary load/store arithmetic. Keep
+            // the live count so maintenance still waits for any open guard.
+            let counter = &self.readers[0].0;
+            counter.store(
+                counter
+                    .load(Ordering::Relaxed)
+                    .checked_add(1)
+                    .expect("reader count overflow"),
+                Ordering::Relaxed,
+            );
+            return Read {
+                store: self.store.get(),
+                counter,
+                single: true,
+            };
+        }
         let counter = &self.readers[counter_index()].0;
         loop {
             if self.requested.load(Ordering::Acquire) != 0 {
@@ -1715,6 +1762,7 @@ impl<S: Grow> Shared<S> {
                 return Read {
                     store: self.store.get(),
                     counter,
+                    single: false,
                 };
             }
 
