@@ -41,6 +41,7 @@ impl Id {
 pub struct Node {
     pub level: u32,
     pub partition: Function,
+    pub grouped: bool,
     /// The class that leads to the empty set, or `u32::MAX`.
     pub hole: u32,
 }
@@ -49,6 +50,7 @@ impl Node {
     const TERMINAL: Self = Self {
         level: TERMINAL,
         partition: Function::FALSE,
+        grouped: false,
         hole: u32::MAX,
     };
 }
@@ -264,6 +266,16 @@ struct Stored {
     ground: std::sync::OnceLock<Arc<Ground>>,
 }
 impl Stored {
+    fn summary(&self) -> Node {
+        let grouped = self
+            .ground
+            .get()
+            .is_some_and(|g| matches!(&**g,Ground::Leaf(keys) if keys.len()>1));
+        Node {
+            grouped,
+            ..self.head
+        }
+    }
     fn new(head: Node) -> Self {
         Self {
             head,
@@ -336,6 +348,7 @@ impl State {
                 Stored::new(Node {
                     level,
                     partition: f,
+                    grouped: false,
                     hole: children
                         .iter()
                         .position(|&child| child == Id::FALSE)
@@ -492,7 +505,7 @@ impl State {
                                 true
                             });
                             Ground::new(keys.into(), level as usize + 1 == layout.len(), |i, _| {
-                                (ids[i], self.node(ids[i]).head)
+                                (ids[i], self.node(ids[i]).summary())
                             })
                         });
                     }
@@ -558,7 +571,7 @@ impl Store {
         if id.is_constant() {
             Node::TERMINAL
         } else {
-            self.read().node(id).head
+            self.read().node(id).summary()
         }
     }
 
@@ -566,7 +579,7 @@ impl Store {
     pub fn child(&self, id: Id, class: u32) -> (Id, Node) {
         let state = self.read();
         let child = state.node(id).edges[class as usize];
-        (child, state.node(child).head)
+        (child, state.node(child).summary())
     }
 
     pub fn scans_level(&self, level: usize) -> bool {
@@ -593,7 +606,7 @@ impl Store {
                     .1
                     .evaluate(node.partition, &[k]);
                 let child = node.edges[class as usize];
-                (k, (child, state.node(child).head))
+                (k, (child, state.node(child).summary()))
             }
         }
     }
@@ -746,7 +759,7 @@ impl Store {
                 node.ground.get_or_init(|| {
                     Ground::new(keys.into(), level + 1 == self.layout.len(), |i, _| {
                         let id = s.children[s.key_labels[i] as usize];
-                        (id, state.node(id).head)
+                        (id, state.node(id).summary())
                     })
                 });
             }
