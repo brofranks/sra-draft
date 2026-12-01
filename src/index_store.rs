@@ -633,7 +633,7 @@ impl Store {
         let node = state.node(id);
         match &**node.ground.get().unwrap() {
             Ground::Leaf(keys) => (keys[pos], (Id::TRUE, Node::TERMINAL)),
-            Ground::Keys(keys, Some(map), ..) => (keys[pos], map[&keys[pos]]),
+            Ground::Keys(keys, Some(map), ..) => (keys[pos], map[&keys[pos]].clone()),
             Ground::Keys(keys, None, ..) => {
                 let k = keys[pos];
                 let class = self.layout[node.level as usize]

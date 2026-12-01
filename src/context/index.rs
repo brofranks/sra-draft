@@ -386,7 +386,7 @@ impl<'a> Scan<'a> {
         self.pos += 1;
         Some(self.first.take().unwrap_or_else(|| {
             if let Some(view)=&self.view && let Some((k,(id,node)))=view.direct(pos){
-                (k,Residual{id,node,..root.clone()})
+                (k,Residual{id,node,index: root.index})
             } else {root.point(pos)}
         }))
     }
@@ -459,7 +459,7 @@ impl<'a> Residual<'a> {
         let field = self.index.algebra(self.level());
         if field.is_keyed() {
             if let Some(hit) = self.with_ground(|g| g.lookup(value)).flatten() {
-                return hit.map(|(id, node)| Self { id, node, ..self.clone() });
+                return hit.map(|(id, node)| Self { id, node, index: self.index });
             }
         } else {
             assert_eq!(
@@ -492,7 +492,7 @@ impl<'a> Residual<'a> {
             (self.node.partition, Self {
                 id: Id::TRUE,
                 node: Node::TERMINAL,
-                ..self.clone()
+                index: self.index
             })
         })
     }
@@ -506,7 +506,7 @@ impl<'a> Residual<'a> {
             (foreign || g.scan()).then(||Scan{
                 len:g.len(),pos:0,
                 view:(g.len()>1).then(|| Arc::clone(g)),
-                first:g.direct(0).map(|(k,(id,node))|(k,Self{id,node,..self.clone()})),
+                first:g.direct(0).map(|(k,(id,node))|(k,Self{id,node,index: self.index})),
             })
         }).flatten();
         assert!(!foreign || scan.is_some(),"cross-algebra restrictions require an explicit finite keyed node");
@@ -555,10 +555,10 @@ impl<'a> Residual<'a> {
     /// The last successful preparation of `scan` must have used this exact
     /// residual, with its source retained continuously since preparation.
     /// Its copied IDs and headers borrow that source's traced descendants.
-    pub unsafe fn next_set(&self, scan: &mut SetScan) -> Option<(Self, &[u64], bool)> {
+    pub unsafe fn next_set<'b>(&self, scan: &'b mut SetScan) -> Option<(Self, &'b [u64], bool)> {
         let ((id, node), keys) = scan.groups.get(scan.pos)?;
         scan.pos += 1;
-        Some((Self { id: *id, node: node.clone(), ..self.clone() }, keys, keys.len() == scan.members.len()))
+        Some((Self { id: *id, node: node.clone(), index: self.index }, keys, keys.len() == scan.members.len()))
     }
 
     /// Retains canonical class headers for a partition sweep.
@@ -572,7 +572,7 @@ impl<'a> Residual<'a> {
             scratch.point=None;
             let (i,_)=a.advance(scratch,&mut |i|i!=self.node.hole,false)?;
             let (id,node)=classes[i as usize].clone();
-            Some(Self{id,node,..self.clone()})
+            Some(Self{id,node,index: self.index})
         }else{self.next(a,scratch)}
     }
 
@@ -582,7 +582,7 @@ impl<'a> Residual<'a> {
 
     pub fn point(&self, pos: usize) -> (u64, Self) {
         let (key, (id, node)) = self.index.store.ground_point(self.id, pos);
-        (key, Self { id, node, ..self.clone() })
+        (key, Self { id, node, index: self.index })
     }
 
     fn child(&self, i: u32) -> Self {
