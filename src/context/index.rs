@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::{AlgebraId, Context, Predicate};
 use crate::backend::{Algebra, BoolOp, Function, Refine};
 use crate::index_store::Store;
-pub use crate::index_store::{Id, IndexView, Node};
+pub use crate::index_store::{GroundMap, Id, IndexView, Node};
 use crate::util::count::Count;
 use crate::util::dag::Idx;
 

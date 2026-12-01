@@ -860,3 +860,20 @@ impl IndexView<'_> {
         })
     }
 }
+
+/// The concrete key/leaf map used by the matched loop comparison.
+pub type GroundMap = ahash::AHashMap<u32, smallvec::SmallVec<[u32; 4]>>;
+
+impl IndexView<'_> {
+    /// Exposes the prepared map under admission to a read-only consumer.
+    #[inline(always)]
+    pub fn with_inline<T>(&self, id: Id, then: impl FnOnce(&GroundMap) -> T) -> T {
+        self.read(|s| {
+            let node = s.node(id);
+            let Side::Inline(m) = node.side.get().unwrap().as_ref() else {
+                unreachable!()
+            };
+            then(m)
+        })
+    }
+}
