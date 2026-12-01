@@ -602,6 +602,20 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         dead: bool,
         points: Option<crate::index::Scan<'a>>,
     }
+    #[inline(always)]
+    fn finish_one<M: Mode>(
+        sum: Option<M::Sum>, cell: usize, level: usize, state: M::Level, flow: Flow<M>,
+        eval: &mut Run<'_>, memo: &mut M::Memo, mode: &mut M,
+    ) -> Flow<M> {
+        let flow = flow.map_continue(|value| match sum {
+            Some(mut sum) => {
+                mode.push(&mut sum, cell, value);
+                mode.finish_sum(sum)
+            }
+            None => value,
+        });
+        mode.exit(memo, level, state, eval, flow)
+    }
     let mut frames: Vec<Frame<'_, M>> = Vec::new();
     let key = cells
         .clone()
@@ -656,6 +670,15 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     };
                     debug_assert_eq!(eval.reads.last(), Some(&cell));
                     eval.pop_reads(1);
+                    if level + 1 == cells.len() {
+                        let flow = then(eval, mode);
+                        eval.push_read(cell);
+                        if let Some(mark) = borrowed {
+                            eval.restore(mark);
+                        }
+                        result = Some(finish_one(sum, cell, level, state, flow, eval, memo, mode));
+                        continue;
+                    }
                     frames.push(Frame {
                         cell,
                         level,
@@ -707,14 +730,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     eval.restore(frame.mark);
                 }
                 let f = frames.pop().unwrap();
-                let flow = flow.map_continue(|value| match f.sum {
-                    Some(mut sum) => {
-                        mode.push(&mut sum, f.cell, value);
-                        mode.finish_sum(sum)
-                    }
-                    None => value,
-                });
-                result = Some(mode.exit(memo, f.level, f.state, eval, flow));
+                result = Some(finish_one(f.sum, f.cell, f.level, f.state, flow, eval, memo, mode));
                 continue;
             }
             if !frame.dead {
