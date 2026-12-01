@@ -577,19 +577,29 @@ impl Store {
         let algebra=&*self.layout[level].1;
         let cell=&node.value.ground;
         Some(cell.get_or_init(||{
-            let mut entries=Vec::new();
-            let mut scratch=Refine::default();
-            algebra.refine(node.partition,Function::TRUE,&mut scratch);
-            while let Some(i)=algebra.next(&mut scratch,&mut |i|i!=node.hole){
-                let child=node.edges[i as usize];
-                if let Some(k)=scratch.point {
-                    entries.push((k,child));
-                }else{
-                    let token=Held::new(algebra,algebra.cell(&mut scratch));
-                    let mut cursor=algebra.members(token.function());
-                    while let Some(key)=cursor.next(){entries.push((key[0],child));}
+            let hole=node.hole as usize;
+            let f=if hole>=node.edges.len() { Function::TRUE } else {
+                let raw=if node.edges.len()==2 {
+                    algebra.inc_ref(node.partition);node.partition
+                } else {
+                    // Quotients number their first class zero. The resulting
+                    // Boolean map may therefore describe the hole itself.
+                    let labels:Vec<_>=(0..node.edges.len()).map(|i|u32::from((i==hole)!=(hole==0))).collect();
+                    algebra.quotient(node.partition,&labels,&mut Align::default())
+                };
+                if hole==0 {raw} else {
+                    let inverse=Held::new(algebra,raw);
+                    algebra.apply(BoolOp::AndNot,Function::TRUE,inverse.function())
                 }
-                scratch.point=None;
+            };
+            let support=Held::new(algebra,f);
+            let mut cursor=algebra.members(support.function());
+            let mut entries=Vec::new();
+            while let Some(value)=cursor.next(){
+                let child=if level+1==self.layout.len(){Id::TRUE}else{
+                    node.edges[algebra.evaluate(node.partition,value) as usize]
+                };
+                entries.push((value[0],child));
             }
             entries.sort_unstable_by_key(|p|p.0);
             let keys=entries.iter().map(|entry|entry.0).collect();
