@@ -272,6 +272,24 @@ impl IndexRoot {
         }
     }
 
+    /// Copies the initial head and any point-selected child under one read.
+    pub fn open_point(&self, key: Option<u64>) -> (Residual<'_>, Option<Option<Residual<'_>>>) {
+        if let Some(k) = key
+            && self.index.algebra(0).is_keyed()
+        {
+            let (node, hit) = self.index.store.open_point(self.id, k);
+            let root = Residual {
+                index: &self.index,
+                id: self.id,
+                node,
+            };
+            return (
+                root,
+                hit.map(|v| v.map(|(id, node)| Residual { id, node, ..root })),
+            );
+        }
+        (self.residual(), None)
+    }
     /// The predicate and continuation of a single attached case at `level`.
     ///
     /// Returns both handles owned when the first of two classes is empty.

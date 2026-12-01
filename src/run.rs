@@ -603,7 +603,17 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         points: Option<crate::index::Scan<'a>>,
     }
     let mut frames: Vec<Frame<'_, M>> = Vec::new();
-    let mut next = Some((source.residual(), 0));
+    let key = cells
+        .clone()
+        .next()
+        .and_then(|i| match eval.cells[eval.maps[i]].value {
+            Value::Point(k, _) | Value::Known(k, _) => Some(k),
+            _ => None,
+        });
+    // Only copied IDs and heads survive the mode boundary. The source
+    // retains them even if enter invokes a callback or triggers maintenance.
+    let (root, mut hit) = source.open_point(key);
+    let mut next = Some((root, 0));
     let mut result = None;
     loop {
         if let Some((root, level)) = next.take() {
@@ -620,9 +630,11 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     // A skipped source level admits the full field universe
                     // and can adopt the other source's algebra.
                     _ if root.level() > level => Some((Some(root), None)),
-                    Value::Point(k, _) | Value::Known(k, _) => {
-                        Some((root.seek(eval.cells[cell].algebra, k), Some(mode.sum())))
-                    }
+                    Value::Point(k, _) | Value::Known(k, _) => Some((
+                        hit.take()
+                            .unwrap_or_else(|| root.seek(eval.cells[cell].algebra, k)),
+                        Some(mode.sum()),
+                    )),
                     _ => None,
                 } {
                     let Some(child) = child else {

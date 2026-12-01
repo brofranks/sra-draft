@@ -582,6 +582,14 @@ impl Store {
         (child, state.node(child).summary())
     }
 
+    pub fn open_point(&self, id: Id, key: u64) -> (Node, Option<Option<Child>>) {
+        let state = self.read();
+        let node = state.node(id);
+        let hit = (node.level == 0)
+            .then(|| node.ground.get().and_then(|g| g.lookup(key)))
+            .flatten();
+        (node.summary(), hit)
+    }
     pub fn scans_level(&self, level: usize) -> bool {
         if level + 1 == self.layout.len() {
             LEAF
