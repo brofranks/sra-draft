@@ -463,7 +463,7 @@ pub fn append_rows(
                 );
                 assert_eq!(
                     predicate.algebra(),
-                    *column,
+                    column.namespace(),
                     "predicate uses an incompatible algebra"
                 );
                 p += 1;
