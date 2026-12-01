@@ -576,6 +576,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         slot: Option<usize>,
         /// The undo mark of the cell being explored.
         mark: usize,
+        dead: bool,
     }
     let mut frames: Vec<Frame<'_, M>> = Vec::new();
     let mut next = Some((root, 0));
@@ -616,6 +617,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         sum,
                         slot: None,
                         mark: 0,
+                        dead: true,
                     });
                     next = Some((child, level + 1));
                     continue;
@@ -635,6 +637,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         sum: Some(mode.sum()),
                         slot: Some(slot),
                         mark: 0,
+                        dead: eval.cells[cell].reads == 1 && !mode.needs(cell),
                     });
                 }
             }
@@ -656,7 +659,9 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 result = Some(mode.exit(memo, f.level, f.state, eval, flow));
                 continue;
             }
-            eval.restore(frame.mark);
+            if !frame.dead {
+                eval.restore(frame.mark);
+            }
             match flow {
                 ControlFlow::Continue(value) => {
                     mode.push(frame.sum.as_mut().unwrap(), frame.cell, value)
@@ -677,19 +682,22 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
             let Some(child) = frame.root.next(algebra, scratch) else {
                 break;
             };
-            let p = match scratch.point {
-                Some(k) => Value::Point(k, OnceLock::new()),
-                None => Value::Fn(algebra.cell(scratch)),
-            };
-            if let Some(mark) = eval.tighten(frame.cell, p) {
+            if !frame.dead {
+                let p = match scratch.point {
+                    Some(k) => Value::Point(k, OnceLock::new()),
+                    None => Value::Fn(algebra.cell(scratch)),
+                };
+                let Some(mark) = eval.tighten(frame.cell, p) else {
+                    let empty = mode.identity();
+                    mode.push(sum, frame.cell, empty);
+                    continue;
+                };
                 frame.mark = mark;
-                debug_assert_eq!(eval.reads.last(), Some(&frame.cell));
-                eval.pop_reads(1);
-                next = Some((child, frame.level + 1));
-                break;
             }
-            let empty = mode.identity();
-            mode.push(sum, frame.cell, empty);
+            debug_assert_eq!(eval.reads.last(), Some(&frame.cell));
+            eval.pop_reads(1);
+            next = Some((child, frame.level + 1));
+            break;
         }
         if next.is_none() {
             let f = frames.pop().unwrap();
