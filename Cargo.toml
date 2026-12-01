@@ -8,4 +8,5 @@ rust-version = "1.100"
 description = "Hybrid symbolic and concrete binary relations with fused, user-controlled query execution"
 
 [dependencies]
+smallvec = "1"
 ahash = "0.8"

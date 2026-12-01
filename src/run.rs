@@ -616,7 +616,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         });
         mode.exit(memo, level, state, eval, flow)
     }
-    let mut frames: Vec<Frame<'_, M>> = Vec::new();
+    let mut frames = smallvec::SmallVec::<[Frame<'_, M>; 2]>::new();
     let key = cells
         .clone()
         .next()
