@@ -198,7 +198,7 @@ type Layout = [(usize, Arc<dyn Algebra>, bool)];
 type State = Dag<Id, Stored, Id>;
 
 const HASH: bool = true;
-const LEAF: bool = false;
+const LEAF: bool = true;
 const GROUP: bool = false;
 const FLAT: bool = false;
 
