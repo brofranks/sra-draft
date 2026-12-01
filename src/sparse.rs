@@ -1349,7 +1349,26 @@ impl PackedView<'_> {
                             );
                         }
                     }
-                    base += half * usize::from(edges[base + half] >> 32 <= u64::from(k));
+                    // The initial window covers the slice. Taking the upper
+                    // half advances its start by exactly the amount removed.
+                    // SAFETY: half < len and base + len <= edges.len().
+                    let mid = (unsafe { edges.get_unchecked(base + half) } >> 32) as u32;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let mut step = 0usize;
+                        // LLVM can reintroduce a key-dependent jump for a select.
+                        // SAFETY: register-only unsigned compare and conditional move.
+                        unsafe {
+                            std::arch::asm!("cmp {mid:e}, {key:e}", "cmovbe {step}, {half}",
+                                mid = in(reg) mid, key = in(reg) k, step = inout(reg) step,
+                                half = in(reg) half, options(pure, nomem, nostack));
+                        }
+                        base += step;
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        base += half * usize::from(mid <= k);
+                    }
                     len -= half;
                 }
                 base + usize::from(edges[base] >> 32 <= u64::from(k))
