@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use super::{AlgebraId, Context, Predicate};
 use crate::backend::{Algebra, BoolOp, Function, Refine};
-use crate::index_store::{Id, Node, Store};
+use crate::index_store::Store;
+pub use crate::index_store::{Id, IndexView, Node};
 use crate::util::count::Count;
 use crate::util::dag::Idx;
 
@@ -324,6 +325,13 @@ pub struct Residual<'a> {
 }
 
 impl<'a> Residual<'a> {
+    pub fn physical(self) -> (Id, Node) {
+        (self.id, self.node)
+    }
+    pub fn view(self, held: bool) -> IndexView<'a> {
+        self.index.store.view(held)
+    }
+
     /// Scratch ladder: this level's algebra.
     #[inline(always)]
     pub fn algebra(self) -> &'a dyn crate::backend::Algebra {

@@ -195,7 +195,33 @@ thread_local! {
 }
 
 type Layout = [(usize, Arc<dyn Algebra>)];
-type State = Dag<Id, Node, Id>;
+type State = Dag<Id, Stored, Id>;
+
+struct Stored {
+    head: Node,
+    side: std::sync::OnceLock<Box<Side>>,
+}
+
+impl Stored {
+    fn new(head: Node) -> Self {
+        Self {
+            head,
+            side: Default::default(),
+        }
+    }
+}
+impl std::ops::Deref for Stored {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.head
+    }
+}
+type Leaf = smallvec::SmallVec<[u32; 4]>;
+enum Side {
+    Keyed(ahash::AHashMap<u32, (Id, Node)>),
+    Leaf(Leaf),
+    Inline(ahash::AHashMap<u32, Leaf>),
+}
 
 /// One owned partition per released node, batched by bound algebra.
 #[derive(Default)]
@@ -252,14 +278,14 @@ impl State {
             |node, edges| (node.level, node.partition, edges) == (level, f, children),
             || {
                 partition.f = None;
-                Node {
+                Stored::new(Node {
                     level,
                     partition: f,
                     hole: children
                         .iter()
                         .position(|&child| child == Id::FALSE)
                         .map_or(u32::MAX, |i| i as u32),
-                }
+                })
             },
             children,
         );
@@ -425,7 +451,11 @@ impl Store {
     pub fn new(layout: Box<Layout>, nodes: usize, edges: usize) -> Self {
         Self {
             layout,
-            shared: Shared::new(Dag::with_capacity(nodes, edges, [Node::TERMINAL; 2])),
+            shared: Shared::new(Dag::with_capacity(
+                nodes,
+                edges,
+                [Node::TERMINAL; 2].map(Stored::new),
+            )),
         }
     }
 
@@ -444,7 +474,7 @@ impl Store {
         if id.is_constant() {
             Node::TERMINAL
         } else {
-            *self.read().node(id).value
+            self.read().node(id).head
         }
     }
 
@@ -452,7 +482,7 @@ impl Store {
     pub fn child(&self, id: Id, class: u32) -> (Id, Node) {
         let state = self.read();
         let child = state.node(id).edges[class as usize];
-        (child, *state.node(child).value)
+        (child, state.node(child).head)
     }
 
     /// The borrowed predicate and child of a single attached case at `level`.
@@ -531,7 +561,7 @@ impl Store {
                     (id, next) = (edges[i], 0);
                     continue;
                 }
-                *node.value
+                node.head
             };
             let level = node.level as usize;
             let algebra = &*self.layout[level].1;
@@ -694,5 +724,139 @@ impl Drop for Store {
             }
         }
         batches.release();
+    }
+}
+
+/// Admitted or per-operation index reads in the hand-loop ladder.
+pub struct IndexView<'a> {
+    store: &'a Store,
+    guard: Option<Read<'a, State>>,
+}
+
+impl Store {
+    pub fn view(&self, held: bool) -> IndexView<'_> {
+        IndexView {
+            store: self,
+            guard: held.then(|| self.read()),
+        }
+    }
+}
+
+impl IndexView<'_> {
+    #[inline(always)]
+    fn read<T>(&self, then: impl FnOnce(&State) -> T) -> T {
+        if let Some(state) = &self.guard {
+            then(state)
+        } else {
+            then(&self.store.read())
+        }
+    }
+    #[inline(always)]
+    pub fn child(&self, id: Id, c: u32) -> (Id, Node) {
+        self.read(|s| {
+            let child = s.node(id).edges[c as usize];
+            (child, s.node(child).head)
+        })
+    }
+    /// Adds a physical lookup to the retained node. Build under index then scalar admission.
+    pub fn prepare(
+        &self,
+        root: Id,
+        p: &crate::sparse::PackedView<'_>,
+        rows: usize,
+        keyed: bool,
+        leaves: bool,
+    ) {
+        self.read(|s| {
+            let node = s.node(root);
+            let mut runs = Vec::new();
+            p.runs(node.partition, node.hole, &mut runs);
+            let mut leaf_runs = Vec::new();
+            let values = |head: Node, buf: &mut Vec<_>| -> Leaf {
+                buf.clear();
+                p.runs(head.partition, head.hole, buf);
+                let mut leaf = Leaf::new();
+                for &(lo, hi, _) in buf.iter() {
+                    assert!(leaf.len() as u64 + hi - lo <= rows as u64);
+                    leaf.extend((lo..hi).map(|k| k as u32));
+                }
+                leaf
+            };
+            let mut keys = ahash::AHashMap::new();
+            let mut inline = ahash::AHashMap::new();
+            let mut nkeys = 0u64;
+            for (lo, hi, c) in runs {
+                nkeys += hi - lo;
+                assert!(nkeys <= rows as u64);
+                let id = node.edges[c as usize];
+                let child = s.node(id);
+                if keyed && leaves {
+                    let leaf = values(child.head, &mut leaf_runs);
+                    for k in lo..hi {
+                        inline.insert(k as u32, leaf.clone());
+                    }
+                } else if keyed {
+                    for k in lo..hi {
+                        keys.insert(k as u32, (id, child.head));
+                    }
+                } else {
+                    child
+                        .side
+                        .get_or_init(|| Box::new(Side::Leaf(values(child.head, &mut leaf_runs))));
+                }
+            }
+            if keyed {
+                let side = if leaves {
+                    Side::Inline(inline)
+                } else {
+                    Side::Keyed(keys)
+                };
+                assert!(node.side.set(Box::new(side)).is_ok());
+            }
+        });
+    }
+    #[inline(always)]
+    pub fn keyed(&self, id: Id, k: u32) -> Option<(Id, Node)> {
+        self.read(|s| match s.node(id).side.get().unwrap().as_ref() {
+            Side::Keyed(m) => m.get(&k).copied(),
+            _ => unreachable!(),
+        })
+    }
+    /// Calls a read-only consumer under index admission.
+    #[inline(always)]
+    pub fn leaf<const KEYED: bool>(&self, id: Id, k: u32, mut emit: impl FnMut(u32)) {
+        self.read(|s| {
+            let node = s.node(id);
+            let leaf = match node.side.get().unwrap().as_ref() {
+                Side::Inline(m) if KEYED => m.get(&k),
+                Side::Leaf(v) if !KEYED => Some(v),
+                _ => unreachable!(),
+            };
+            if let Some(v) = leaf {
+                for &z in v {
+                    emit(z);
+                }
+            }
+        })
+    }
+}
+
+impl IndexView<'_> {
+    /// Resolves the inline root once for a flat outer scan under this admission.
+    #[inline(always)]
+    pub fn inline_rows(&self, id: Id, rows: &[(u32, u32)], mut emit: impl FnMut(u32, u32)) {
+        self.read(|s| {
+            let node = s.node(id);
+            let Side::Inline(m) = node.side.get().unwrap().as_ref() else {
+                unreachable!()
+            };
+            for &(x, y) in rows {
+                if let Some(zs) = m.get(&y) {
+                    for &z in zs {
+                        emit(x, z);
+                    }
+                }
+            }
+        })
     }
 }

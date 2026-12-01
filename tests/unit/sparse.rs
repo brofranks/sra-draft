@@ -340,7 +340,10 @@ fn collision(initial: u32, last: u32) {
         .intern(
             dag::structural_hash((0_u32, entries.as_slice())),
             |_, _| false,
-            || Node { initial },
+            || Node {
+                initial,
+                hash: Default::default(),
+            },
             &[entries[0], 2_u64 << 32 | u64::from(last)],
         )
         .unwrap();

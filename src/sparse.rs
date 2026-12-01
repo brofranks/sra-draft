@@ -31,6 +31,7 @@ const EDGE_CAPACITY: usize = 262_144;
 
 #[derive(Debug)]
 struct Node {
+    hash: std::sync::OnceLock<Box<Ground>>,
     /// The payload at zero, before any transition.
     initial: u32,
 }
@@ -349,7 +350,10 @@ impl State {
             self.intern(
                 dag::structural_hash((initial, entries)),
                 |node, edges| node.initial == initial && edges == entries,
-                || Node { initial },
+                || Node {
+                    initial,
+                    hash: Default::default(),
+                },
                 entries,
             )?
         };
@@ -401,7 +405,14 @@ impl SparseStore {
     /// capacity overflows `usize`.
     pub fn with_capacity(nodes: usize, edges: usize, threads: usize) -> Self {
         assert!(threads != 0, "maintenance thread count must be nonzero");
-        let state = Dag::with_capacity(nodes, edges, (0..2).map(|initial| Node { initial }));
+        let state = Dag::with_capacity(
+            nodes,
+            edges,
+            (0..2).map(|initial| Node {
+                initial,
+                hash: Default::default(),
+            }),
+        );
         Self {
             shared: Shared::new(state),
             threads,
@@ -1230,3 +1241,122 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
 #[cfg(test)]
 #[path = "../tests/unit/sparse.rs"]
 mod tests;
+
+#[derive(Debug)]
+struct Ground {
+    hole: u32,
+    classes: ahash::AHashMap<u32, u32>,
+}
+
+/// Packed reads in the fixed-loop experiment. A held view excludes maintenance.
+pub struct PackedView<'a> {
+    table: &'a SparseAlgebra<Packed>,
+    guard: Option<dag::Read<'a, State>>,
+}
+
+impl SparseAlgebra<Packed> {
+    /// Opens a view of one 32-bit field.
+    pub fn view(&self, held: bool) -> PackedView<'_> {
+        assert_eq!(self.sort.width(), 32);
+        PackedView {
+            table: self,
+            guard: held.then(|| self.store.shared.read(self.store.threads)),
+        }
+    }
+}
+
+impl PackedView<'_> {
+    #[inline(always)]
+    fn read<T>(&self, then: impl FnOnce(&State) -> T) -> T {
+        if let Some(state) = &self.guard {
+            then(state)
+        } else {
+            then(&self.table.store.shared.read(self.table.store.threads))
+        }
+    }
+
+    #[inline(always)]
+    fn runs_of(node: NodeRef<'_, Node, u64>, hole: u32, mut emit: impl FnMut(u64, u64, u32)) {
+        let (mut lo, mut class) = (0, node.initial);
+        for &entry in node.edges {
+            let hi = entry >> 32;
+            if class != hole {
+                emit(lo, hi, class);
+            }
+            lo = hi;
+            class = entry as u32;
+        }
+        if class != hole {
+            emit(lo, 1u64 << 32, class);
+        }
+    }
+
+    /// Copies the accepted runs under one admission.
+    #[inline(always)]
+    pub fn runs(&self, f: Function, hole: u32, out: &mut Vec<(u64, u64, u32)>) {
+        self.read(|state| Self::runs_of(state.node(f), hole, |lo, hi, c| out.push((lo, hi, c))));
+    }
+
+    /// Builds the exact key map only for a large partition of the finite input.
+    pub fn prepare_hash(&self, f: Function, hole: u32, rows: usize) {
+        self.read(|state| {
+            let node = state.node(f);
+            if node.edges.len() < 64 {
+                return;
+            }
+            node.hash.get_or_init(|| {
+                let mut classes = ahash::AHashMap::new();
+                Self::runs_of(state.node(f), hole, |lo, hi, c| {
+                    assert!(classes.len() as u64 + hi - lo <= rows as u64);
+                    for k in lo..hi {
+                        classes.insert(k as u32, c);
+                    }
+                });
+                Box::new(Ground { hole, classes })
+            });
+        });
+    }
+
+    /// Packed class lookup. Hash and branchless modes share the small-node search.
+    #[inline(always)]
+    pub fn seek<const HASH: bool, const BRANCHLESS: bool>(
+        &self,
+        f: Function,
+        k: u32,
+        hole: u32,
+    ) -> u32 {
+        self.read(|state| {
+            let node = state.node(f);
+            if HASH
+                && let Some(g) = node.hash.get()
+                && g.hole == hole
+            {
+                return g.classes.get(&k).copied().unwrap_or(hole);
+            }
+            let edges = node.edges;
+            let i = if BRANCHLESS && edges.len() >= 64 {
+                let (mut base, mut len) = (0, edges.len());
+                while len > 1 {
+                    let half = len / 2;
+                    #[cfg(target_arch = "x86_64")]
+                    if half >= 8 {
+                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                        // SAFETY: both next-level midpoints are in the active window.
+                        unsafe {
+                            _mm_prefetch::<_MM_HINT_T0>(edges.as_ptr().add(base + half / 2).cast());
+                            _mm_prefetch::<_MM_HINT_T0>(
+                                edges.as_ptr().add(base + half + half / 2).cast(),
+                            );
+                        }
+                    }
+                    base += half * usize::from(edges[base + half] >> 32 <= u64::from(k));
+                    len -= half;
+                }
+                base + usize::from(edges[base] >> 32 <= u64::from(k))
+            } else {
+                search(Packed, edges, k.into())
+            };
+            run_payload(Packed, node.initial, edges, i)
+        })
+    }
+}
