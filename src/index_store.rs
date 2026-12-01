@@ -900,6 +900,17 @@ impl GroundView<'_> {
                 .expect("hand loop requires explicit ground nodes"),
         )
     }
+    /// Resolves a ground map once for a read-only consumer.
+    pub fn with_keys<T>(
+        &self,
+        id: Id,
+        then: impl FnOnce(&ahash::AHashMap<u64, Child>) -> T,
+    ) -> T {
+        self.read(id, |g| match g {
+            Ground::Keys(_, Some(map)) => then(map),
+            _ => panic!("expected a keyed non-leaf"),
+        })
+    }
     /// Copies sorted driving keys and their distinct child identities.
     pub fn keys(&self, id: Id) -> Vec<(u64, Id)> {
         self.read(id, |g| {
