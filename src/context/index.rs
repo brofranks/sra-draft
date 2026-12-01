@@ -365,6 +365,7 @@ pub struct SetScan {
 }
 
 impl SetScan {
+    /// The sorted keys of the last live group delivered.
     pub fn keys(&self) -> &[u64] {
         &self.groups[self.pos - 1].1
     }
@@ -507,6 +508,7 @@ impl<'a> Residual<'a> {
         scan
     }
 
+    /// Groups a bounded Boolean support into the children it reaches.
     pub fn refine_set(self, algebra: AlgebraId, p: Function, dead: bool, scan: &mut SetScan) -> bool {
         if p.is_constant() || self.foreign(algebra) || !self.index.algebra(self.level()).is_keyed() {
             return false;
@@ -533,7 +535,14 @@ impl<'a> Residual<'a> {
         true
     }
 
-    pub fn next_set(self, scan: &mut SetScan) -> Option<(Self, &[u64], bool)> {
+    /// Delivers one child copied from the keyed table.
+    ///
+    /// # Safety
+    ///
+    /// The last successful preparation of `scan` must have used this exact
+    /// residual, with its source retained continuously since preparation.
+    /// Its copied IDs and headers borrow that source's traced descendants.
+    pub unsafe fn next_set(self, scan: &mut SetScan) -> Option<(Self, &[u64], bool)> {
         let &((id, node), ref keys) = scan.groups.get(scan.pos)?;
         scan.pos += 1;
         Some((Self { id, node, ..self }, keys, keys.len() == scan.members.len()))
