@@ -1193,21 +1193,25 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
         Some(class)
     }
 
-    fn cell(&self, scratch: &mut Refine) -> Function {
-        let l = self.l;
-        let (f, p, identity) = (scratch.f, scratch.p, scratch.identity);
-        // If the predicate reaches one class, it is that class's cell.
-        let single = scratch.groups.reached() == 1;
-        let i = scratch.position.unwrap() - 1;
-        let (class, initial, transitions) = scratch.groups.selected(i).unwrap();
-        if single {
-            self.inc_ref(p);
-            return p;
+    fn alias(&self, scratch: &Refine) -> Option<Function> {
+        if scratch.groups.reached() == 1 {
+            Some(scratch.p)
+        } else if scratch.identity && scratch.class == 1 {
+            Some(scratch.f)
+        } else {
+            None
         }
-        if identity && class == 1 {
+    }
+
+    fn cell(&self, scratch: &mut Refine) -> Function {
+        if let Some(f) = self.alias(scratch) {
             self.inc_ref(f);
             return f;
         }
+        let l = self.l;
+        let (f, identity) = (scratch.f, scratch.identity);
+        let i = scratch.position.unwrap() - 1;
+        let (_, initial, transitions) = scratch.groups.selected(i).unwrap();
         self.store.shared.retry(self.store.threads, |state| {
             if identity {
                 // Flip the payloads of `f` under the guard that interns them,

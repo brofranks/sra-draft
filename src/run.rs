@@ -93,6 +93,7 @@ pub struct Cell {
     /// The current restriction, shared by every occurrence of this cell.
     value: Value,
     reads: usize,
+    borrowed: bool,
 }
 
 /// The active equation `y = map(x)` between two cells.
@@ -125,7 +126,9 @@ pub struct Run<'c> {
     /// The active equations, a forest over cells.
     pub equations: Vec<Equation>,
     /// Cell roots replaced by the narrowings in progress, restored on return.
-    undo: Vec<(usize, Value)>,
+    undo: Vec<(usize, Value, bool)>,
+    /// Roots keeping borrowed partitions live, including during unwinding.
+    sources: Vec<IndexRoot>,
     /// Refinement buffers, used as a stack by open levels.
     ///
     /// A level keeps its refinement suspended while its children run, so each
@@ -147,6 +150,7 @@ impl<'c> Run<'c> {
             maps: (0..slots.len()).collect(),
             equations: Vec::new(),
             undo: Vec::new(),
+            sources: Vec::new(),
             refine: Vec::new(),
             open: 0,
         };
@@ -164,6 +168,7 @@ impl<'c> Run<'c> {
                 algebra: slot.algebra,
                 value: Value::Fn(Function::TRUE),
                 reads: 0,
+                borrowed: false,
             }
         }));
     }
@@ -200,7 +205,10 @@ impl<'c> Run<'c> {
             "predicate uses an incompatible algebra"
         );
         self.cx.resolve(c.algebra).inc_ref(p.function());
-        if let Some(old) = std::mem::replace(&mut c.value, Value::Fn(p.function())).token() {
+        let old = std::mem::replace(&mut c.value, Value::Fn(p.function()));
+        if !std::mem::take(&mut c.borrowed)
+            && let Some(old) = old.token()
+        {
             self.cx.resolve(c.algebra).dec_ref(old);
         }
     }
@@ -284,9 +292,13 @@ impl<'c> Run<'c> {
     /// forest reaches from a nonempty `p` stays nonempty: a transferred
     /// predicate is empty only for the first assignment of an equation, which
     /// [`Self::narrow`] rejects before assigning.
-    fn assign(&mut self, cell: usize, p: Value, from: usize) {
+    fn assign(&mut self, cell: usize, p: Value, borrowed: bool, from: usize) {
         let old = std::mem::replace(&mut self.cells[cell].value, p);
-        self.undo.push((cell, old));
+        self.undo.push((
+            cell,
+            old,
+            std::mem::replace(&mut self.cells[cell].borrowed, borrowed),
+        ));
         for i in 0..self.equations.len() {
             let eq = &self.equations[i];
             let (x, y) = (eq.x, eq.y);
@@ -299,7 +311,7 @@ impl<'c> Run<'c> {
                 self.cx.resolve(self.cells[other].algebra).dec_ref(next);
                 continue;
             }
-            self.assign(other, Value::Fn(next), i);
+            self.assign(other, Value::Fn(next), false, i);
         }
     }
 
@@ -435,7 +447,7 @@ impl<'c> Run<'c> {
                 self.cx.resolve(self.cells[cell].algebra).dec_ref(f);
             }
         } else {
-            self.assign(cell, p, usize::MAX);
+            self.assign(cell, p, false, usize::MAX);
         }
         Some(mark)
     }
@@ -443,9 +455,12 @@ impl<'c> Run<'c> {
     /// Restores the cell roots replaced since the undo mark `mark`.
     #[inline(always)]
     pub fn restore(&mut self, mark: usize) {
-        for (cell, old) in self.undo.drain(mark..).rev() {
+        for (cell, old, borrowed) in self.undo.drain(mark..).rev() {
             let c = &mut self.cells[cell];
-            if let Some(f) = std::mem::replace(&mut c.value, old).token() {
+            let value = std::mem::replace(&mut c.value, old);
+            if !std::mem::replace(&mut c.borrowed, borrowed)
+                && let Some(f) = value.token()
+            {
                 self.cx.resolve(c.algebra).dec_ref(f);
             }
         }
@@ -455,12 +470,18 @@ impl<'c> Run<'c> {
 impl Drop for Run<'_> {
     fn drop(&mut self) {
         // Unwinding leaves replaced roots owned by pending narrowings.
-        for (cell, old) in &self.undo {
+        for (cell, old, borrowed) in &self.undo {
+            if *borrowed {
+                continue;
+            }
             if let Some(f) = old.token() {
                 self.cx.resolve(self.cells[*cell].algebra).dec_ref(f);
             }
         }
         for c in &self.cells {
+            if c.borrowed {
+                continue;
+            }
             if let Some(f) = c.value.token() {
                 self.cx.resolve(c.algebra).dec_ref(f);
             }
@@ -557,7 +578,7 @@ impl Exec for () {
 /// The invocation retains its native source root throughout the walk, so
 /// every yielded child stays reachable.
 fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
-    root: Residual<'_>,
+    source: &IndexRoot,
     cells: Range<usize>,
     eval: &mut Run<'_>,
     memo: &mut M::Memo,
@@ -578,7 +599,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         mark: usize,
     }
     let mut frames: Vec<Frame<'_, M>> = Vec::new();
-    let mut next = Some((root, 0));
+    let mut next = Some((source.residual(), 0));
     let mut result = None;
     loop {
         if let Some((root, level)) = next.take() {
@@ -677,19 +698,33 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
             let Some(child) = frame.root.next(algebra, scratch) else {
                 break;
             };
-            let p = match scratch.point {
-                Some(k) => Value::Point(k, OnceLock::new()),
-                None => Value::Fn(algebra.cell(scratch)),
-            };
-            if let Some(mark) = eval.tighten(frame.cell, p) {
+            {
+                let mark = if let Some(k) = scratch.point {
+                    eval.tighten(frame.cell, Value::Point(k, OnceLock::new()))
+                } else if let Some(f) = algebra.alias(scratch) {
+                    let mark = eval.undo.len();
+                    if f != scratch.p {
+                        if !eval.sources.contains(source) {
+                            eval.sources.push(source.clone());
+                        }
+                        eval.assign(frame.cell, Value::Fn(f), true, usize::MAX);
+                    }
+                    Some(mark)
+                } else {
+                    let p = algebra.cell(scratch);
+                    eval.tighten(frame.cell, Value::Fn(p))
+                };
+                let Some(mark) = mark else {
+                    let empty = mode.identity();
+                    mode.push(sum, frame.cell, empty);
+                    continue;
+                };
                 frame.mark = mark;
-                debug_assert_eq!(eval.reads.last(), Some(&frame.cell));
-                eval.pop_reads(1);
-                next = Some((child, frame.level + 1));
-                break;
             }
-            let empty = mode.identity();
-            mode.push(sum, frame.cell, empty);
+            debug_assert_eq!(eval.reads.last(), Some(&frame.cell));
+            eval.pop_reads(1);
+            next = Some((child, frame.level + 1));
+            break;
         }
         if next.is_none() {
             let f = frames.pop().unwrap();
@@ -740,14 +775,7 @@ impl Exec for IndexRoot {
                     || mode.needs(cell)
             })
             .map_or(0, |i| i + 1);
-        let result = walk(
-            self.residual(),
-            map.start..map.start + stop,
-            eval,
-            memo,
-            mode,
-            then,
-        );
+        let result = walk(self, map.start..map.start + stop, eval, memo, mode, then);
         eval.pop_reads(arity);
         result
     }
