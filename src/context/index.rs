@@ -251,6 +251,12 @@ pub struct IndexRoot {
 }
 
 impl IndexRoot {
+    /// Reachable finite nodes, realized tables and instrumented visited nodes.
+    pub fn keyed_census(&self,other:&Self)->(usize,usize,usize){
+        assert_eq!(self.index,other.index);
+        self.index.store.census([self.id,other.id])
+    }
+
     /// The physical index interpreting this root.
     #[inline(always)]
     pub fn index(&self) -> &Index {
@@ -377,6 +383,9 @@ impl<'a> Scan<'a> {
 }
 
 impl<'a> Residual<'a> {
+    #[cfg(feature="visits")]
+    pub fn record(self){self.index.store.visit(self.id)}
+
     /// The memo key in this source index during the lifetime of its root.
     #[inline(always)]
     pub fn key(self) -> usize {

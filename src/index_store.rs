@@ -266,15 +266,14 @@ impl Ground {
     }
 }
 struct Stored {
+    // Finite authored support. Two denotes a known multivalue leaf.
+    finite:std::sync::atomic::AtomicU8,
     head: Node,
     ground: std::sync::OnceLock<Arc<Ground>>,
 }
 impl Stored {
     fn summary(&self) -> Node {
-        let grouped = self
-            .ground
-            .get()
-            .is_some_and(|g| matches!(&**g,Ground::Leaf(keys) if keys.len()>1));
+        let grouped=self.finite.load(std::sync::atomic::Ordering::Relaxed)==2;
         Node {
             grouped,
             ..self.head
@@ -283,6 +282,7 @@ impl Stored {
     fn new(head: Node) -> Self {
         Self {
             head,
+            finite:Default::default(),
             ground: Default::default(),
         }
     }
@@ -492,26 +492,9 @@ impl State {
                     let (left, right) = (self.node(key.1), self.node(key.2));
                     if left.level == level
                         && right.level == level
-                        && let (Some(a), Some(b)) = (left.ground.get(), right.ground.get())
-                    {
-                        result.ground.get_or_init(|| {
-                            let mut keys = a.keys().to_vec();
-                            keys.extend_from_slice(b.keys());
-                            keys.sort_unstable();
-                            keys.dedup();
-                            let mut ids = Vec::new();
-                            keys.retain(|k| {
-                                let class = algebra.evaluate(result.partition, &[*k]);
-                                if class == result.hole {
-                                    return false;
-                                }
-                                ids.push(result.edges[class as usize]);
-                                true
-                            });
-                            Ground::new(keys.into(), level as usize + 1 == layout.len(), || result.edges.iter().map(|&c|(c,self.node(c).summary())).collect(), |i, _| {
-                                (ids[i], self.node(ids[i]).summary())
-                            })
-                        });
+                        && left.finite.load(std::sync::atomic::Ordering::Relaxed)!=0
+                        && right.finite.load(std::sync::atomic::Ordering::Relaxed)!=0 {
+                        result.finite.fetch_max(1,std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 s.children.truncate(first);
@@ -586,16 +569,67 @@ impl Store {
         (child, state.node(child).summary())
     }
 
+    /// Realizes finite support from the immutable canonical partition.
+    fn data<'a>(&self,state:&'a State,id:Id)->Option<&'a Arc<Ground>> {
+        let node=state.node(id);
+        if node.finite.load(std::sync::atomic::Ordering::Relaxed)==0 {return None}
+        let level=node.level as usize;
+        let algebra=&*self.layout[level].1;
+        let cell=&node.value.ground;
+        Some(cell.get_or_init(||{
+            let mut entries=Vec::new();
+            let mut scratch=Refine::default();
+            algebra.refine(node.partition,Function::TRUE,&mut scratch);
+            while let Some(i)=algebra.next(&mut scratch,&mut |i|i!=node.hole){
+                let child=node.edges[i as usize];
+                if let Some(k)=scratch.point {
+                    entries.push((k,child));
+                }else{
+                    let token=Held::new(algebra,algebra.cell(&mut scratch));
+                    let mut cursor=algebra.members(token.function());
+                    while let Some(key)=cursor.next(){entries.push((key[0],child));}
+                }
+                scratch.point=None;
+            }
+            entries.sort_unstable_by_key(|p|p.0);
+            let keys=entries.iter().map(|entry|entry.0).collect();
+            Ground::new(keys,level+1==self.layout.len(),||node.edges.iter().map(|&c|(c,state.node(c).summary())).collect(),|i,_|{
+                let child=entries[i].1;
+                (child,state.node(child).summary())
+            })
+        }))
+    }
+
+    pub fn census(&self,roots:[Id;2])->(usize,usize,usize) {
+        let state=self.read();
+        let mut stack=roots.to_vec();
+        let mut seen=std::collections::HashSet::new();
+        let (mut eligible,mut realized,mut visited)=(0,0,0);
+        while let Some(id)=stack.pop(){
+            if id.is_constant() || !seen.insert(id){continue}
+            let node=state.node(id);
+            if node.finite.load(std::sync::atomic::Ordering::Relaxed)!=0 {
+                eligible+=1;realized+=usize::from(node.ground.get().is_some());
+                #[cfg(feature="visits")]
+                {visited+=VISITS.with(|s| usize::from(s.borrow().contains(&(self as *const _ as usize,id))));}
+            }
+            stack.extend_from_slice(node.edges);
+        }
+        (eligible,realized,visited)
+    }
+    #[cfg(feature="visits")]
+    pub fn visit(&self,id:Id){VISITS.with(|s|s.borrow_mut().insert((self as *const _ as usize,id)));}
+
     pub fn open_point(&self, id: Id, key: u64) -> (Node, Option<Option<Child>>) {
         let state = self.read();
         let node = state.node(id);
         let hit = (node.level == 0)
-            .then(|| node.ground.get().and_then(|g| g.lookup(key)))
+            .then(|| self.data(&state,id).and_then(|g| g.lookup(key)))
             .flatten();
         (node.summary(), hit)
     }
     pub fn ground_view(&self,id:Id)->Option<Arc<Ground>> {
-        self.read().node(id).ground.get().cloned()
+        self.data(&self.read(),id).cloned()
     }
 
     pub fn scans_level(&self, level: usize) -> bool {
@@ -607,13 +641,13 @@ impl Store {
     }
 
     pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Arc<Ground>) -> T) -> Option<T> {
-        self.read().node(id).ground.get().map(|g| f(g))
+        self.data(&self.read(),id).map(|g| f(g))
     }
 
     pub fn ground_point(&self, id: Id, pos: usize) -> (u64, Child) {
         let state = self.read();
         let node = state.node(id);
-        match &**node.ground.get().unwrap() {
+        match &**self.data(&state,id).unwrap() {
             Ground::Leaf(keys) => (keys[pos], (Id::TRUE, Node::TERMINAL)),
             Ground::Keys(keys, Some(map), ..) => (keys[pos], map[&keys[pos]]),
             Ground::Keys(keys, None, ..) => {
@@ -772,12 +806,8 @@ impl Store {
             let node = state.node(id);
             // A reduced level has no node to annotate.
             if node.level as usize == level {
-                node.ground.get_or_init(|| {
-                    Ground::new(keys.into(), level + 1 == self.layout.len(), || node.edges.iter().map(|&c|(c,state.node(c).summary())).collect(), |i, _| {
-                        let id = s.children[s.key_labels[i] as usize];
-                        (id, state.node(id).summary())
-                    })
-                });
+                let kind=if level+1==self.layout.len() && keys.len()>1 {2}else{1};
+                node.finite.fetch_max(kind,std::sync::atomic::Ordering::Relaxed);
             }
         }
         BUILD.set(s);
@@ -891,3 +921,6 @@ impl Drop for Store {
         batches.release();
     }
 }
+
+#[cfg(feature="visits")]
+thread_local!{ static VISITS:std::cell::RefCell<std::collections::HashSet<(usize,Id)>>=Default::default(); }
