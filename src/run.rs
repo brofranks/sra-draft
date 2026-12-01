@@ -83,7 +83,7 @@ impl Value {
     }
 }
 
-/// One restriction in a bound algebra, owning its root once materialized.
+/// One restriction in a bound algebra, owning or borrowing its root.
 ///
 /// Cells hold raw tokens rather than [`Predicate`] handles so each delivered
 /// refinement cell costs one reference count, not a context clone as well.
@@ -93,6 +93,7 @@ pub struct Cell {
     /// The current restriction, shared by every occurrence of this cell.
     value: Value,
     reads: usize,
+    /// Whether a retained source owns this partition reference.
     borrowed: bool,
 }
 
@@ -700,7 +701,8 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         let algebra = cx.resolve(eval.cells[frame.cell].algebra);
         loop {
             let scratch = &mut eval.refine[frame.slot.unwrap()];
-            let Some((child, token)) = frame.root.advance(algebra, scratch, false) else {
+            // Borrowable shortcuts have no reference to retain during selection.
+            let Some(child) = frame.root.next(algebra, scratch) else {
                 break;
             };
             if !frame.dead {
@@ -716,7 +718,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                     }
                     Some(mark)
                 } else {
-                    let p = token.unwrap_or_else(|| algebra.cell(scratch));
+                    let p = algebra.cell(scratch);
                     eval.tighten(frame.cell, Value::Fn(p))
                 };
                 let Some(mark) = mark else {

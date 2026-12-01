@@ -709,6 +709,7 @@ pub trait Algebra: Send + Sync {
     /// Advances and optionally retains an immediately available cell under
     /// the same admission. A returned token owns one reference. An absent
     /// token leaves construction to `cell` after the guard is released.
+    /// With `retain` false the returned token must be absent.
     fn advance(
         &self,
         scratch: &mut Refine,

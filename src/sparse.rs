@@ -1201,13 +1201,7 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
         };
         (scratch.class, scratch.position) = (class, Some(i + 1));
         let token = if retain && let Some(state) = guard.as_ref() {
-            let alias = if scratch.groups.reached() == 1 {
-                Some(scratch.p)
-            } else if scratch.identity && class == 1 {
-                Some(scratch.f)
-            } else {
-                None
-            };
+            let alias = self.alias(scratch);
             if let Some(f) = alias
                 && !f.is_constant()
             {
