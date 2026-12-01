@@ -704,10 +704,11 @@ fn collection_compares_contents_with_noncanonical_backend_tokens() {
     let b = set(&cx, &two, [2]);
     let mut mode = Collect::new(a.root().index().clone(), &[0], 1, None);
     let mut sum = mode.sum();
-    mode.push(&mut sum, 0, a.root().clone());
-    mode.push(&mut sum, 0, b.root().clone());
+    mode.push(&mut sum, 0, sra::run::Piece::Root(a.root().clone()));
+    mode.push(&mut sum, 0, sra::run::Piece::Root(b.root().clone()));
     let before = table.0.lock().unwrap().cases;
-    let out = mode.finish_sum(sum);
+    let piece = mode.finish_sum(sum);
+    let out = mode.root(piece);
     assert_eq!(table.0.lock().unwrap().cases, before + 1);
     let chain = a.root().apply(BoolOp::Or, b.root());
     assert_ne!(out.residual().key(), chain.residual().key());

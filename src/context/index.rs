@@ -534,6 +534,9 @@ impl<'a> Residual<'a> {
 pub struct BalancedUnion(Vec<Option<IndexRoot>>);
 
 impl BalancedUnion {
+    /// Whether no partial union remains.
+    pub fn is_empty(&self) -> bool { self.0.iter().all(Option::is_none) }
+
     /// Adds a branch to the union.
     ///
     /// # Panics

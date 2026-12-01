@@ -1006,7 +1006,7 @@ pub type Memo = Vec<MemoLevel>;
 #[derive(Default)]
 pub struct MemoLevel {
     /// Cached suffix roots by key.
-    pub entries: Map<Box<[u64]>, IndexRoot>,
+    pub entries: Map<Box<[u64]>, Piece>,
     /// Retained predicates keeping the keys' tokens live.
     pub live: Vec<Predicate>,
     /// Fingerprints of the keys computed so far.
@@ -1015,6 +1015,45 @@ pub struct MemoLevel {
     /// concrete point joins, costs neither retained clones nor an entry; a
     /// collision merely memoizes a key one sighting early.
     pub seen: Set<u64>,
+}
+
+/// The head of an unbuilt single-coordinate attachment.
+///
+#[derive(Clone, Debug)]
+pub enum Head {
+    /// One single-word point.
+    Point(u64),
+    /// A scalar predicate.
+    Pred(Predicate),
+}
+
+/// A collected branch: a root, or one attachment not yet built.
+///
+/// `Lazy` denotes `head` at output `level` above a
+/// nonempty `child` that starts below that level. Sums build lazy branches in
+/// bulk; every other consumer builds the root.
+#[derive(Clone, Debug)]
+pub enum Piece {
+    /// A built root.
+    Root(IndexRoot),
+    /// An unbuilt attachment.
+    Lazy {
+        /// The output level `head` fills.
+        level: usize,
+        /// The attached point or predicate.
+        head: Head,
+        /// The nonempty continuation below `level`.
+        child: IndexRoot,
+    },
+}
+
+impl Piece {
+    fn is_empty(&self) -> bool {
+        match self {
+            Piece::Root(r) => r.is_empty(),
+            Piece::Lazy { .. } => false,
+        }
+    }
 }
 
 /// The sum over one level's refinement cells of one query cell.
@@ -1029,12 +1068,32 @@ pub struct MemoLevel {
 /// with the case node at the end.
 #[derive(Default)]
 pub struct Sum {
-    /// Each attached root, its scalar predicate, and its continuation.
-    cases: Vec<(IndexRoot, Predicate, IndexRoot)>,
+    /// the sole branch so far, passed through unbuilt when
+    /// no second branch arrives.
+    only: Option<Piece>,
+    /// point branches of the own coordinate, built as one
+    /// level, and that level.
+    points: Vec<(u64, IndexRoot)>,
+    point_level: usize,
+    /// Each case's scalar predicate and continuation at the own coordinate,
+    /// with the branch's built root when it arrived built.
+    cases: Vec<(Predicate, IndexRoot, Option<IndexRoot>)>,
     /// The coordinate shared by the cases.
     level: usize,
+    /// attachments above one shared child, merged by a
+    /// balanced scalar union: level, child, and partial unions.
+    merged: Vec<(usize, IndexRoot, Vec<Option<Predicate>>, Vec<u64>, Option<Piece>)>,
     /// Pairwise union of branches with other shapes.
     rest: BalancedUnion,
+}
+
+impl Sum {
+    fn is_fresh(&self) -> bool {
+        self.points.is_empty()
+            && self.cases.is_empty()
+            && self.merged.is_empty()
+            && self.rest.is_empty()
+    }
 }
 
 /// The root holding `child` where coordinate `level` satisfies `p`.
@@ -1053,6 +1112,8 @@ fn attach(index: &Index, level: usize, p: &Predicate, child: &IndexRoot) -> Inde
 /// Collection mode: materializes accepting branches into one output index,
 /// memoizing completed suffixes.
 pub struct Collect {
+    /// Projected point tuples accepted by the counting sink.
+    pub distinct: Option<(Vec<usize>,Set<Box<[u64]>>)>,
     /// The physical index for every collected branch.
     output: Index,
     levels: Vec<Vec<usize>>,
@@ -1087,6 +1148,7 @@ impl Collect {
         }
         Self {
             remaining,
+            distinct: None,
             output,
             pending: levels.iter().map(|p| !p.is_empty()).collect(),
             levels,
@@ -1105,11 +1167,11 @@ impl Collect {
     /// terminal branches and cache hits report here, and unwinding must not
     /// count them again. An exclusion probe keeps its own suffix cache, and a
     /// cache hit may replay an empty suffix, which removes nothing.
-    fn observe(&mut self, suffix: IndexRoot, eval: &Run<'_>) -> Flow<Self> {
+    fn observe(&mut self, suffix: Piece, eval: &Run<'_>) -> Flow<Self> {
         if self.remaining.is_none() {
             return ControlFlow::Continue(suffix);
         }
-        let mut root = suffix.clone();
+        let mut root = self.root(suffix.clone());
         for &cell in self.retired.iter().rev() {
             root = self.attach(cell, eval, root);
         }
@@ -1119,6 +1181,131 @@ impl Collect {
             return ControlFlow::Break(remaining.clone());
         }
         ControlFlow::Continue(suffix)
+    }
+
+    /// The root a piece denotes.
+    pub fn root(&self, piece: Piece) -> IndexRoot {
+        match piece {
+            Piece::Root(r) => r,
+            Piece::Lazy {
+                level,
+                head: Head::Point(key),
+                child,
+            } => self.output.values(level, &[key], &[child]),
+            Piece::Lazy {
+                level,
+                head: Head::Pred(p),
+                child,
+            } => self.output.cases(level, &self.output.empty(), &[(&p, &child)]),
+        }
+    }
+
+    /// Attaches `cell` above a piece, leaving a single-coordinate attachment
+    /// unbuilt.
+    fn attach_lazy(&self, cell: usize, eval: &Run<'_>, piece: Piece) -> Piece {
+        let child = self.root(piece);
+        match self.levels[cell].as_slice() {
+            &[level] if child.residual().level() > level => Piece::Lazy {
+                level,
+                head: match eval.cells[cell].value {
+                    Value::Known(key,_) | Value::Point(key,_) => Head::Point(key),
+                    Value::Fn(_) => Head::Pred(eval.predicate(cell)),
+                },
+                child,
+            },
+            _ => Piece::Root(self.attach(cell, eval, child)),
+        }
+    }
+
+    /// Unions an attachment above `child` into the sum's group for that
+    /// child: (p -> c) | (q -> c) = (p | q -> c), a scalar union instead of an
+    /// index union that aligns and interns whole levels.
+    fn merge(sum: &mut Sum, level: usize, head: Head, child: IndexRoot, original: Piece) {
+        let key = child.residual().key();
+        let m = match sum
+            .merged
+            .iter()
+            .position(|m| m.0 == level && m.1.residual().key() == key)
+        {
+            Some(i) => {
+                // A second member retires the lone original.
+                sum.merged[i].4 = None;
+                &mut sum.merged[i]
+            }
+            None => {
+                // A lone member keeps its original, built or not.
+                sum.merged
+                    .push((level, child, Vec::new(), Vec::new(), Some(original)));
+                sum.merged.last_mut().unwrap()
+            }
+        };
+        // Points gather as keys and build one set at the end.
+        let p = match head {
+            Head::Point(k) => {
+                m.3.push(k);
+                return;
+            }
+            Head::Pred(p) => p,
+        };
+        // A binary counter of partial unions keeps the total work balanced
+        // instead of growing one union per branch.
+        let mut p = p;
+        for slot in &mut m.2 {
+            match slot.take() {
+                Some(q) => p = q.apply(BoolOp::Or, &p),
+                None => {
+                    *slot = Some(p);
+                    return;
+                }
+            }
+        }
+        m.2.push(Some(p));
+    }
+
+    /// Adds one branch of a sum that has more than one.
+    fn add_branch(&self, sum: &mut Sum, cell: usize, value: Piece) {
+        let own = self.levels.get(cell).map(Vec::as_slice);
+        match value {
+            // The refinement's cells are disjoint, so branches of the own
+            // single coordinate are cases of one level.
+            Piece::Lazy { level, head, child } if own == Some(&[level][..]) => match head {
+                Head::Point(key) => {
+                    sum.point_level = level;
+                    sum.points.push((key, child));
+                }
+                Head::Pred(p) => {
+                    sum.level = level;
+                    sum.cases.push((p, child, None));
+                }
+            },
+            Piece::Lazy { level, head, child } => {
+                let lone = Piece::Lazy {
+                    level,
+                    head: head.clone(),
+                    child: child.clone(),
+                };
+                Self::merge(sum, level, head, child, lone);
+            }
+            Piece::Root(r) => {
+                // One output coordinate of `cell` is the only level of the
+                // output this branch can have attached outermost, and its
+                // region lies within this refinement cell, so the cases
+                // collected here are disjoint.
+                if let Some(&[level]) = own
+                    && let Some((p, child)) = r.attachment(level)
+                {
+                    sum.level = level;
+                    sum.cases.push((p, child, Some(r)));
+                    return;
+                }
+                let level = r.residual().level();
+                if let Some((p, child)) = r.attachment(level) {
+                    Self::merge(sum, level, Head::Pred(p), child, Piece::Root(r));
+                    return;
+                }
+                sum.rest.push(r);
+            }
+        }
     }
 
     /// Attaches the output coordinates of `cell` above `child`.
@@ -1153,7 +1340,7 @@ impl Collect {
 }
 
 impl Mode for Collect {
-    type Output = IndexRoot;
+    type Output = Piece;
     type Break = IndexRoot;
     type Memo = Memo;
     type Sum = Sum;
@@ -1164,55 +1351,80 @@ impl Mode for Collect {
         self.sums.pop().unwrap_or_default()
     }
     #[inline(always)]
-    fn push(&mut self, sum: &mut Self::Sum, cell: usize, value: IndexRoot) {
+    fn push(&mut self, sum: &mut Self::Sum, cell: usize, value: Piece) {
         if value.is_empty() {
             return;
         }
-        // One output coordinate of `cell` is the only level of the output
-        // this branch can have attached outermost, and its region lies within
-        // this refinement cell, so the cases collected here are disjoint.
-        if let Some(&[level]) = self.levels.get(cell).map(Vec::as_slice)
-            && let Some((p, child)) = value.attachment(level)
-        {
-            sum.level = level;
-            sum.cases.push((value, p, child));
-            return;
+        match sum.only.take() {
+            None if sum.is_fresh() => sum.only = Some(value),
+            only => {
+                if let Some(only) = only {
+                    self.add_branch(sum, cell, only);
+                }
+                self.add_branch(sum, cell, value);
+            }
         }
-        sum.rest.push(value);
     }
     #[inline(always)]
-    fn finish_sum(&mut self, mut sum: Self::Sum) -> IndexRoot {
-        let out = match sum.cases.len() {
-            0 => None,
-            // A lone case already owns exactly the node we would rebuild.
-            1 => Some(sum.cases.pop().unwrap().0),
-            _ => {
-                let cases: Vec<_> = sum.cases.iter().map(|(_, p, child)| (p, child)).collect();
-                let out = self.output.cases(sum.level, &self.output.empty(), &cases);
-                // Backends may give equal partitions distinct tokens. Compare
-                // the k-ary union with a pairwise union by their contents.
-                #[cfg(debug_assertions)]
-                {
-                    let chain = sum
-                        .cases
-                        .iter()
-                        .fold(self.output.empty(), |a, (b, _, _)| a.apply(BoolOp::Or, b));
-                    assert!(
-                        chain.apply(BoolOp::Xor, &out).is_empty(),
-                        "the k-ary union differs from the Or chain"
-                    );
-                }
-                sum.cases.clear();
-                Some(out)
+    fn finish_sum(&mut self, mut sum: Self::Sum) -> Piece {
+        // A lone branch is the whole sum, still unbuilt.
+        if let Some(only) = sum.only.take() {
+            self.sums.push(sum);
+            return only;
+        }
+        if !sum.points.is_empty() {
+            sum.points.sort_unstable_by_key(|&(key, _)| key);
+            let keys: Vec<u64> = sum.points.iter().map(|&(key, _)| key).collect();
+            let children: Vec<IndexRoot> = sum.points.drain(..).map(|(_, child)| child).collect();
+            sum.rest.push(self.output.values(sum.point_level, &keys, &children));
+        }
+        let out = (!sum.cases.is_empty()).then(|| {
+            // A lone built case already owns exactly the node we would rebuild.
+            if sum.cases.len() == 1 && sum.cases[0].2.is_some() {
+                return sum.cases.pop().unwrap().2.unwrap();
             }
-        };
-        let out = out
-            .into_iter()
-            .chain(sum.rest.drain())
-            .reduce(|a, b| a.apply(BoolOp::Or, &b))
-            .unwrap_or_else(|| self.output.empty());
+            let cases: Vec<_> = sum.cases.iter().map(|(p, child, _)| (p, child)).collect();
+            let out = self.output.cases(sum.level, &self.output.empty(), &cases);
+            // Backends may give equal partitions distinct tokens. Compare
+            // the k-ary union with a pairwise union by their contents.
+            // only cases that arrived built are checked.
+            #[cfg(debug_assertions)]
+            if sum.cases.iter().all(|c| c.2.is_some()) {
+                let chain = sum.cases.iter().fold(self.output.empty(), |a, (_, _, b)| {
+                    a.apply(BoolOp::Or, b.as_ref().unwrap())
+                });
+                assert!(
+                    chain.apply(BoolOp::Xor, &out).is_empty(),
+                    "the k-ary union differs from the Or chain"
+                );
+            }
+            sum.cases.clear();
+            out
+        });
+        for (level, child, parts, mut keys, lone) in sum.merged.drain(..) {
+            if let Some(lone) = lone {
+                sum.rest.push(self.root(lone));
+                continue;
+            }
+            let points = (!keys.is_empty()).then(|| {
+                keys.sort_unstable();
+                keys.dedup();
+                self.output
+                    .context()
+                    .set(self.output.algebra(level), &keys)
+            });
+            let p = parts
+                .into_iter()
+                .flatten()
+                .chain(points)
+                .reduce(|a, b| a.apply(BoolOp::Or, &b))
+                .unwrap();
+            sum.rest
+                .push(self.output.cases(level, &self.output.empty(), &[(&p, &child)]));
+        }
+        let out = out.into_iter().chain(sum.rest.drain()).reduce(|a,b| a.apply(BoolOp::Or,&b)).unwrap_or_else(|| self.output.empty());
         self.sums.push(sum);
-        out
+        Piece::Root(out)
     }
 
     #[inline(always)]
@@ -1229,23 +1441,33 @@ impl Mode for Collect {
     }
 
     #[inline(always)]
-    fn identity(&mut self) -> IndexRoot {
-        self.output.empty()
+    fn identity(&mut self) -> Piece {
+        Piece::Root(self.output.empty())
     }
 
     #[inline(always)]
-    fn add(&mut self, out: &mut IndexRoot, value: IndexRoot) {
-        *out = out.apply(BoolOp::Or, &value);
+    fn add(&mut self, out: &mut Piece, value: Piece) {
+        let a = self.root(std::mem::replace(out, Piece::Root(self.output.empty())));
+        let b = self.root(value);
+        *out = Piece::Root(a.apply(BoolOp::Or, &b));
     }
 
     /// Every output cell that no source has finalized is attached to this
     /// accepting branch.
     #[inline(always)]
     fn done(&mut self, eval: &Run<'_>) -> Flow<Self> {
-        let mut root = self.output.full();
+        if let Some((positions,seen))=&mut self.distinct
+            && positions.iter().all(|&c| matches!(eval.cells[c].value, Value::Known(..)|Value::Point(..))) {
+            seen.insert(positions.iter().map(|&c| match eval.cells[c].value {
+                Value::Known(k,_)|Value::Point(k,_)=>k,
+                Value::Fn(_)=>unreachable!()
+            }).collect());
+            return ControlFlow::Continue(Piece::Root(self.output.empty()));
+        }
+        let mut root = Piece::Root(self.output.full());
         for cell in (0..self.pending.len()).rev() {
             if self.pending[cell] {
-                root = self.attach(cell, eval, root);
+                root = self.attach_lazy(cell, eval, root);
             }
         }
         self.observe(root, eval)
@@ -1280,7 +1502,7 @@ impl Mode for Collect {
         // values, so composition chains recompute it once per upstream branch.
         // The gate trades that recomputation for cheaper keys and smaller
         // caches.
-        if self.coordinates < 2 {
+        if self.coordinates < 2 || self.distinct.is_some() {
             return ((start, None), None);
         }
         if memo.len() <= level {
@@ -1317,6 +1539,9 @@ impl Mode for Collect {
         eval: &Run<'_>,
         mut result: Flow<Self>,
     ) -> Flow<Self> {
+        if key.is_some() && let ControlFlow::Continue(piece @ Piece::Lazy { .. }) = &result {
+            result = ControlFlow::Continue(Piece::Root(self.root(piece.clone())));
+        }
         if let (Some(key), ControlFlow::Continue(suffix)) = (key, &result) {
             memo[level].live.extend(
                 eval.reads
@@ -1334,7 +1559,7 @@ impl Mode for Collect {
                 if root.is_empty() {
                     root
                 } else {
-                    self.attach(cell, eval, root)
+                    self.attach_lazy(cell, eval, root)
                 }
             });
         }

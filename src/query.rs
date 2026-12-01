@@ -1428,6 +1428,15 @@ impl<A: Exec> Query<A> {
     /// Panics if the query's map equations form a cycle, or a map transfers
     /// a predicate between endpoints in different columns or lacks backend support.
     pub fn collect(&self) -> Rel {
+        self.collect_sink(false).0
+    }
+
+    /// Counts distinct projected point tuples and the remaining symbolic union.
+    pub fn sink_count(&self) -> Count {
+        self.collect_sink(true).1
+    }
+
+    fn collect_sink(&self, counting:bool) -> (Rel,Count) {
         let (positions, _) = self.output();
         let rel = match self.universe {
             Universe::Set => Rel::new_set(&self.cx, &self.domain),
@@ -1439,12 +1448,23 @@ impl<A: Exec> Query<A> {
             self.slots.len(),
             None,
         );
+        if counting { mode.distinct=Some((positions.to_vec(),Default::default())); }
         let mut eval = Run::new(&self.cx, &self.slots);
         let result = self.run(&mut eval, positions, &mut mode);
         let root = match result {
-            ControlFlow::Continue(root) | ControlFlow::Break(root) => root,
+            ControlFlow::Continue(piece) => mode.root(piece),
+            ControlFlow::Break(root) => root,
         };
-        rel.with_root(root)
+        let count=match mode.distinct {
+            None=>Count::ZERO,
+            Some((_,seen))=>{
+                let n=if root.is_empty(){seen.len()}else{
+                    seen.iter().filter(|row|!root.contains(row)).count()
+                };
+                root.count()+Count::from(n as u64)
+            }
+        };
+        (rel.with_root(root),count)
     }
 }
 
