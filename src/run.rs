@@ -706,17 +706,25 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 break;
             };
             if !frame.dead {
-                let mark = if let Some(k) = scratch.point {
-                    eval.tighten(frame.cell, Value::Point(k, OnceLock::new()))
-                } else if let Some(f) = algebra.alias(scratch) {
+                let mark = if let Some(f) = algebra.alias(scratch) {
                     let mark = eval.undo.len();
-                    if f != scratch.p {
-                        if !eval.sources.contains(source) {
-                            eval.sources.push(source.clone());
-                        }
+                    if f != scratch.p && !eval.sources.contains(source) {
+                        eval.sources.push(source.clone());
+                    }
+                    if let Some(k) = scratch.point {
+                        // The input restriction stays in undo, or the source owns f.
+                        eval.assign(
+                            frame.cell,
+                            Value::Point(k, OnceLock::from(f)),
+                            true,
+                            usize::MAX,
+                        );
+                    } else if f != scratch.p {
                         eval.assign(frame.cell, Value::Fn(f), true, usize::MAX);
                     }
                     Some(mark)
+                } else if let Some(k) = scratch.point {
+                    eval.tighten(frame.cell, Value::Point(k, OnceLock::new()))
                 } else {
                     let p = algebra.cell(scratch);
                     eval.tighten(frame.cell, Value::Fn(p))
