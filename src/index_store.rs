@@ -32,12 +32,12 @@ impl Id {
     pub const TRUE: Self = Self(1);
 
     #[inline(always)]
-    fn is_constant(self) -> bool {
+    pub fn is_constant(self) -> bool {
         self.0 <= Self::TRUE.0
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Node {
     pub level: u32,
     pub partition: Function,
@@ -203,6 +203,7 @@ const GROUP: bool = true;
 const FLAT: bool = false;
 
 type Child = (Id, Node);
+#[derive(Debug)]
 pub enum Ground {
     Keys(Box<[u64]>, Option<ahash::AHashMap<u64, Child>>),
     Leaf(Box<[u64]>),
@@ -569,6 +570,11 @@ impl Store {
         (child, state.node(child).head)
     }
 
+    pub fn snapshot(&self, id: Id) -> (Node, Option<Arc<Ground>>) {
+        let state = self.read();
+        let node = state.node(id);
+        (node.head, node.ground.get().cloned())
+    }
     pub fn scans_level(&self, level: usize) -> bool {
         if level + 1 == self.layout.len() {
             LEAF
@@ -577,7 +583,7 @@ impl Store {
         }
     }
 
-    pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Ground) -> T) -> Option<T> {
+    pub fn with_ground<T>(&self, id: Id, f: impl FnOnce(&Arc<Ground>) -> T) -> Option<T> {
         self.read().node(id).ground.get().map(|g| f(g))
     }
 

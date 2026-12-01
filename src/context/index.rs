@@ -155,6 +155,7 @@ impl Index {
         IndexRoot {
             index: self.clone(),
             id,
+            snapshot: Default::default(),
         }
     }
 
@@ -241,12 +242,19 @@ impl fmt::Debug for Index {
 ///
 /// Use, clone, and drop roots outside scalar-store guards. See [`Index`].
 #[must_use = "native operations return a new index root"]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct IndexRoot {
     index: Index,
     id: Id,
+    snapshot: std::sync::OnceLock<(Node, Option<Arc<Ground>>)>,
 }
 
+impl PartialEq for IndexRoot {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.index == other.index
+    }
+}
+impl Eq for IndexRoot {}
 impl IndexRoot {
     /// The physical index interpreting this root.
     #[inline(always)]
@@ -262,10 +270,21 @@ impl IndexRoot {
 
     /// The root and its level, borrowed for traversal.
     pub fn residual(&self) -> Residual<'_> {
+        let (node, view) = if self.index.store.layout().first().is_some_and(|col| col.2)
+            && !self.id.is_constant()
+        {
+            let (head, data) = self
+                .snapshot
+                .get_or_init(|| self.index.store.snapshot(self.id));
+            (*head, data.as_ref())
+        } else {
+            (self.index.store.head(self.id), None)
+        };
         Residual {
             index: &self.index,
             id: self.id,
-            node: self.index.store.head(self.id),
+            node,
+            view,
         }
     }
 
@@ -330,6 +349,7 @@ impl Drop for IndexRoot {
 #[derive(Clone, Copy)]
 pub struct Residual<'a> {
     index: &'a Index,
+    view: Option<&'a Arc<Ground>>,
     id: Id,
     node: Node,
 }
@@ -337,7 +357,8 @@ pub struct Residual<'a> {
 pub struct Scan<'a> {
     pub len: usize,
     pos: usize,
-    first: Option<(u64, Residual<'a>)>,
+    view: Arc<Ground>,
+    root: Residual<'a>,
 }
 impl<'a> Scan<'a> {
     pub fn next(&mut self, root: Residual<'a>) -> Option<(u64, Residual<'a>)> {
@@ -346,7 +367,22 @@ impl<'a> Scan<'a> {
         }
         let pos = self.pos;
         self.pos += 1;
-        Some(self.first.take().unwrap_or_else(|| root.point(pos)))
+        Some(
+            self.view
+                .direct(pos)
+                .map(|(k, (id, node))| {
+                    (
+                        k,
+                        Residual {
+                            id,
+                            node,
+                            view: None,
+                            ..self.root
+                        },
+                    )
+                })
+                .unwrap_or_else(|| root.point(pos)),
+        )
     }
 }
 
@@ -412,7 +448,12 @@ impl<'a> Residual<'a> {
         let field = self.index.algebra(self.level());
         if field.is_keyed() {
             if let Some(hit) = self.with_ground(|g| g.lookup(value)).flatten() {
-                return hit.map(|(id, node)| Self { id, node, ..self });
+                return hit.map(|(id, node)| Self {
+                    id,
+                    node,
+                    view: None,
+                    ..self
+                });
             }
         } else {
             assert_eq!(
@@ -430,8 +471,11 @@ impl<'a> Residual<'a> {
     }
 
     #[inline(always)]
-    fn with_ground<T>(self, f: impl FnOnce(&Ground) -> T) -> Option<T> {
-        self.index.store.with_ground(self.id, f)
+    fn with_ground<T>(self, f: impl FnOnce(&Arc<Ground>) -> T) -> Option<T> {
+        match self.view {
+            Some(g) => Some(f(g)),
+            None => self.index.store.with_ground(self.id, f),
+        }
     }
 
     pub fn foreign(self, algebra: AlgebraId) -> bool {
@@ -450,10 +494,8 @@ impl<'a> Residual<'a> {
                 (foreign || (full && g.scan())).then(|| Scan {
                     pos: 0,
                     len: g.len(),
-                    // Copy the first result while classification still holds admission.
-                    first: g
-                        .direct(0)
-                        .map(|(k, (id, node))| (k, Self { id, node, ..self })),
+                    view: Arc::clone(g),
+                    root: self,
                 })
             })
             .flatten();
@@ -470,13 +512,22 @@ impl<'a> Residual<'a> {
 
     pub fn point(self, pos: usize) -> (u64, Self) {
         let (key, (id, node)) = self.index.store.ground_point(self.id, pos);
-        (key, Self { id, node, ..self })
+        (
+            key,
+            Self {
+                id,
+                node,
+                view: None,
+                ..self
+            },
+        )
     }
 
     fn child(self, i: u32) -> Self {
         let (id, node) = self.index.store.child(self.id, i);
         Self {
             index: self.index,
+            view: None,
             id,
             node,
         }
