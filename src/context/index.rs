@@ -83,7 +83,9 @@ impl Index {
                         .layout()
                         .iter()
                         .map(|&(index, _, keyed)| (index, keyed))
-                        .eq(algebras.iter().map(|id| (id.index, id.is_keyed())))
+                        .eq(algebras
+                            .iter()
+                            .map(|id| (id.namespace().index, id.is_keyed())))
                 })
                 .cloned()
         };
@@ -92,12 +94,12 @@ impl Index {
             let layout = algebras
                 .iter()
                 .map(|id| {
-                    let alg = &cx.data.algebras[id.index].1;
+                    let alg = &cx.data.algebras[id.namespace().index].1;
                     assert!(
                         !id.is_keyed() || alg.sort().words() == 1,
                         "keyed fields require single-word values"
                     );
-                    (id.index, Arc::clone(alg), id.is_keyed())
+                    (id.namespace().index, Arc::clone(alg), id.is_keyed())
                 })
                 .collect();
             // Arena construction can panic on the target's capacity limits.
@@ -134,11 +136,12 @@ impl Index {
     /// Panics if the level is outside the layout.
     #[inline(always)]
     pub fn algebra(&self, level: usize) -> AlgebraId {
-        AlgebraId {
+        let column = &self.store.layout()[level];
+        let id = AlgebraId {
             context: self.cx.sorts().id(),
-            index: self.store.layout()[level].0,
-            keyed: self.store.layout()[level].2,
-        }
+            index: column.0,
+        };
+        if column.2 { id.keyed() } else { id }
     }
 
     /// The empty tuple set over this layout.
