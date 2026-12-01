@@ -600,7 +600,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         /// The undo mark of the cell being explored.
         mark: usize,
         dead: bool,
-        points: Option<(usize, usize)>,
+        points: Option<crate::index::Scan<'a>>,
     }
     let mut frames: Vec<Frame<'_, M>> = Vec::new();
     let mut next = Some((source.residual(), 0));
@@ -667,7 +667,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         root,
                         sum: Some(mode.sum()),
                         slot,
-                        points: points.map(|n| (0, n)),
+                        points,
                         mark: 0,
                         dead: eval.cells[cell].reads == 1 && !mode.needs(cell),
                     });
@@ -710,12 +710,10 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         let cx = eval.cx;
         let algebra = cx.resolve(eval.cells[frame.cell].algebra);
         loop {
-            let (child, point, alias, incoming) = if let Some((pos, end)) = &mut frame.points {
-                if pos == end {
+            let (child, point, alias, incoming) = if let Some(scan) = &mut frame.points {
+                let Some((k, child)) = scan.next(frame.root) else {
                     break;
-                }
-                let (k, child) = frame.root.point(*pos);
-                *pos += 1;
+                };
                 let incoming = eval.root(frame.cell).1;
                 if !incoming.is_t() && algebra.evaluate(incoming, &[k]) == 0 {
                     continue;
@@ -723,7 +721,9 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                 (
                     child,
                     Some(k),
-                    frame.root.singleton(*end, eval.cells[frame.cell].algebra),
+                    frame
+                        .root
+                        .singleton(scan.len, eval.cells[frame.cell].algebra),
                     incoming,
                 )
             } else {

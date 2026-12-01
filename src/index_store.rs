@@ -240,6 +240,13 @@ impl Ground {
             Self::Keys(..) => FLAT,
         }
     }
+    pub fn direct(&self, pos: usize) -> Option<(u64, Child)> {
+        match self {
+            Self::Leaf(keys) => Some((keys[pos], (Id::TRUE, Node::TERMINAL))),
+            Self::Keys(keys, Some(m)) => Some((keys[pos], m[&keys[pos]])),
+            Self::Keys(_, None) => None,
+        }
+    }
     pub fn lookup(&self, k: u64) -> Option<Option<Child>> {
         match self {
             Self::Keys(_, Some(m)) => Some(m.get(&k).copied()),

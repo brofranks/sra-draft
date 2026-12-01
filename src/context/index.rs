@@ -334,7 +334,23 @@ pub struct Residual<'a> {
     node: Node,
 }
 
-impl Residual<'_> {
+pub struct Scan<'a> {
+    pub len: usize,
+    pos: usize,
+    first: Option<(u64, Residual<'a>)>,
+}
+impl<'a> Scan<'a> {
+    pub fn next(&mut self, root: Residual<'a>) -> Option<(u64, Residual<'a>)> {
+        if self.pos == self.len {
+            return None;
+        }
+        let pos = self.pos;
+        self.pos += 1;
+        Some(self.first.take().unwrap_or_else(|| root.point(pos)))
+    }
+}
+
+impl<'a> Residual<'a> {
     /// The memo key in this source index during the lifetime of its root.
     #[inline(always)]
     pub fn key(self) -> usize {
@@ -423,14 +439,23 @@ impl Residual<'_> {
     }
 
     /// An explicit-key iteration, if this finite node admits it.
-    pub fn points(self, foreign: bool, full: bool) -> Option<usize> {
+    pub fn points(self, foreign: bool, full: bool) -> Option<Scan<'a>> {
         if !self.index.algebra(self.level()).is_keyed()
             || (!foreign && !(full && self.index.store.scans_level(self.level())))
         {
             return None;
         }
         let n = self
-            .with_ground(|g| (foreign || (full && g.scan())).then(|| g.len()))
+            .with_ground(|g| {
+                (foreign || (full && g.scan())).then(|| Scan {
+                    pos: 0,
+                    len: g.len(),
+                    // Copy the first result while classification still holds admission.
+                    first: g
+                        .direct(0)
+                        .map(|(k, (id, node))| (k, Self { id, node, ..self })),
+                })
+            })
             .flatten();
         assert!(
             !foreign || n.is_some(),
