@@ -487,7 +487,8 @@ impl<'a> Residual<'a> {
 
     /// An explicit-key iteration, if this finite node admits it.
     pub fn points(self, foreign: bool, full: bool) -> Option<Scan<'a>> {
-        if !self.index.algebra(self.level()).is_keyed()
+        if (!foreign && self.node.grouped)
+            || !self.index.algebra(self.level()).is_keyed()
             || (!foreign && !(full && self.index.store.scans_level(self.level())))
         {
             return None;
