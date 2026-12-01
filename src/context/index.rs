@@ -433,6 +433,18 @@ impl Residual<'_> {
         self.index.algebra(self.level()).namespace() != algebra.namespace()
     }
 
+    /// The accepting class of a shared Boolean leaf in this scalar namespace.
+    #[inline(always)]
+    pub fn group(self, algebra: AlgebraId) -> Option<(Function, Self)> {
+        (self.node.grouped && self.node.hole == 0 && !self.foreign(algebra)).then(|| {
+            (self.node.partition, Self {
+                id: Id::TRUE,
+                node: Node::TERMINAL,
+                ..self
+            })
+        })
+    }
+
     /// An explicit-key iteration, if this finite node admits it.
     pub fn points(self, foreign: bool, full: bool) -> Option<usize> {
         if (!foreign && self.node.grouped)

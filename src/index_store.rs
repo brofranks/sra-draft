@@ -47,7 +47,7 @@ pub struct Node {
 }
 
 impl Node {
-    const TERMINAL: Self = Self {
+    pub const TERMINAL: Self = Self {
         level: TERMINAL,
         partition: Function::FALSE,
         grouped: false,
