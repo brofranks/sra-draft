@@ -624,6 +624,7 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
             } else {
                 let cell = eval.maps[cells.start + level];
                 let (state, cached) = mode.enter(memo, root.key(), level, eval);
+                let mut borrowed = None;
                 if let Some(flow) = cached {
                     result = Some(mode.exit(memo, level, state, eval, flow));
                 } else if let Some((child, sum)) = match eval.cells[cell].value {
@@ -635,6 +636,16 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                             .unwrap_or_else(|| root.seek(eval.cells[cell].algebra, k)),
                         Some(mode.sum()),
                     )),
+                    Value::Fn(Function::TRUE) => root.group(eval.cells[cell].algebra).map(|(p, child)| {
+                        if eval.cells[cell].reads != 1 || mode.needs(cell) {
+                            borrowed = Some(eval.undo.len());
+                            if !eval.sources.contains(source) {
+                                eval.sources.push(source.clone());
+                            }
+                            eval.assign(cell, Value::Fn(p), true, usize::MAX);
+                        }
+                        (Some(child), Some(mode.sum()))
+                    }),
                     _ => None,
                 } {
                     let Some(child) = child else {
@@ -652,8 +663,8 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
                         root,
                         sum,
                         slot: None,
-                        mark: 0,
-                        dead: true,
+                        mark: borrowed.unwrap_or(0),
+                        dead: borrowed.is_none(),
                         points: None,
                     });
                     next = Some((child, level + 1));
@@ -692,6 +703,9 @@ fn walk<M: Mode, K: FnMut(&mut Run<'_>, &mut M) -> Flow<M>>(
         if let Some(flow) = result.take() {
             eval.push_read(frame.cell);
             if frame.slot.is_none() && frame.points.is_none() {
+                if !frame.dead {
+                    eval.restore(frame.mark);
+                }
                 let f = frames.pop().unwrap();
                 let flow = flow.map_continue(|value| match f.sum {
                     Some(mut sum) => {
