@@ -3,7 +3,7 @@
 //! One store owns every node; a node is an index into it, so equal functions are equal
 //! indices. Operations are memoized in a lossy table that grows with the store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::io::{self, Write};
 
@@ -148,6 +148,64 @@ impl Bdd {
             writeln!(out, "{} 0", ids[f])?;
         }
         Ok((vars, clauses))
+    }
+
+    // Children have higher levels. Nodes on one level can share a simultaneous
+    // let, keeping the nesting depth bounded by the number of levels.
+    fn lets(&self, roots: &[Node], seen: &mut HashSet<Node>, out: &mut impl Write) -> io::Result<usize> {
+        let mut stack = roots.to_vec();
+        let mut nodes = Vec::new();
+        while let Some(f) = stack.pop() {
+            if f > TRUE && seen.insert(f) {
+                let (_, lo, hi) = self.nodes[f as usize];
+                stack.extend([lo, hi]);
+                nodes.push(f);
+            }
+        }
+        nodes.sort_unstable_by_key(|&f| std::cmp::Reverse(self.var_of(f)));
+        let mut depth = 0;
+        for group in nodes.chunk_by(|&a, &b| self.var_of(a) == self.var_of(b)) {
+            write!(out, "(let (")?;
+            for &f in group {
+                let (v, lo, hi) = self.nodes[f as usize];
+                writeln!(out, "(n{f} (ite b{v} n{hi} n{lo}))")?;
+            }
+            writeln!(out, ")")?;
+            depth += 1;
+        }
+        Ok(depth)
+    }
+
+    /// Writes one SMT-LIB check for an admitted environment without a model.
+    ///
+    /// The admission nodes are in the outer scope. All other reachable nodes
+    /// are bound inside the universal quantifier and may use its variables.
+    pub fn smt2(&self, admitted: Node, factors: &[Node], env: &[u32],
+        internal: std::ops::Range<u32>, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "(set-option :produce-models true)")?;
+        for v in env {
+            writeln!(out, "(declare-const b{v} Bool)")?;
+        }
+        writeln!(out, "(assert (let ((n0 false) (n1 true))")?;
+        let mut seen = HashSet::new();
+        // The assertion, terminal bindings, and outer conjunction stay open.
+        let mut depth = 3 + self.lets(&[admitted], &mut seen, out)?;
+        writeln!(out, "(and n{admitted}")?;
+        if !internal.is_empty() {
+            write!(out, "(forall (")?;
+            for v in internal {
+                write!(out, "(b{v} Bool)")?;
+            }
+            writeln!(out, ")")?;
+            depth += 1;
+        }
+        depth += self.lets(factors, &mut seen, out)?;
+        write!(out, "(not (and true")?;
+        for f in factors {
+            write!(out, " n{f}")?;
+        }
+        writeln!(out, ")){}", ")".repeat(depth))?;
+        writeln!(out, "(check-sat)")
     }
 
     /// Whether the store has grown enough since the last compaction to compact it.

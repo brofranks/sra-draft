@@ -52,6 +52,14 @@ use crate::sym::Engine;
 /// bit of a block joins the agreements that read it into one function of all their bits.
 pub const CUT: usize = 32;
 
+/// The outcome of one search region.
+#[derive(Debug)]
+pub enum Answer {
+    Sat(Vec<Lit>),
+    Unsat,
+    Unknown,
+}
+
 /// Cumulative time spent by the exact questions in a group.
 #[derive(Debug, Default)]
 pub struct Times {
@@ -61,6 +69,9 @@ pub struct Times {
     pub witness: Duration,
     pub cnf: Duration,
     pub sat_wall: Duration,
+    pub smt_export: Duration,
+    pub forall_wall: Duration,
+    pub confirm: Duration,
     /// DIMACS header counts summed over solver calls.
     pub cnf_vars: usize,
     pub cnf_clauses: usize,
@@ -74,6 +85,9 @@ impl AddAssign for Times {
         self.witness += other.witness;
         self.cnf += other.cnf;
         self.sat_wall += other.sat_wall;
+        self.smt_export += other.smt_export;
+        self.forall_wall += other.forall_wall;
+        self.confirm += other.confirm;
         self.cnf_vars += other.cnf_vars;
         self.cnf_clauses += other.cnf_clauses;
     }
@@ -405,6 +419,10 @@ impl<'a> Goals<'a> {
     ///
     /// Panics when quantifying a bit of a block joins more than [`CUT`] bits.
     pub fn consistent(&mut self, region: Node) -> Vec<Block> {
+        self.blocks(region, CUT)
+    }
+
+    fn blocks(&mut self, region: Node, limit: usize) -> Vec<Block> {
         if let Some((_, blocks)) = self.agree.iter().find(|a| a.0 == region) {
             return blocks.clone();
         }
@@ -430,7 +448,7 @@ impl<'a> Goals<'a> {
         self.time.factors += start.elapsed();
         eprintln!("phase=elimination factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
         for b in &mut blocks {
-            b.some = self.eliminate(b.factors.clone(), &[]).0;
+            b.some = self.eliminate(b.factors.clone(), &[], limit).0;
         }
         self.agree.push((region, blocks.clone()));
         blocks
@@ -452,8 +470,8 @@ impl<'a> Goals<'a> {
     ///
     /// # Panics
     ///
-    /// Panics when a step joins more than [`CUT`] bits.
-    fn eliminate(&mut self, factors: Vec<Node>, keep: &[u32]) -> (Node, Vec<Node>) {
+    /// Panics when a step joins more than `limit` bits.
+    fn eliminate(&mut self, factors: Vec<Node>, keep: &[u32], limit: usize) -> (Node, Vec<Node>) {
         let start = Instant::now();
         let mut fs: Vec<(Node, Vec<u32>)> = factors.into_iter().map(|f| (f, self.bits(f))).collect();
         let mut trail = Vec::new();
@@ -468,7 +486,7 @@ impl<'a> Goals<'a> {
             all.sort_unstable();
             all.dedup();
             let Some((_, n, l)) = all.into_iter().map(|l| (keep.contains(&l), joint(l), l)).min() else { break };
-            assert!(n <= CUT, "a cycle of the spec joins {n} assumption and priority bits, more than {CUT}");
+            assert!(n <= limit, "a cycle of the spec joins {n} assumption and priority bits, more than {limit}");
             self.wide = self.wide.max(n);
             let (with, mut rest): (Vec<_>, Vec<_>) = fs.into_iter().partition(|f| f.1.binary_search(&l).is_ok());
             let mut g = TRUE;
@@ -508,12 +526,12 @@ impl<'a> Goals<'a> {
     /// The formula is one more factor of the blocks it shares bits with, its own bits
     /// quantified last so that the steps before them depend on the query only through which
     /// bits it reads. The other blocks contribute the environments where they agree.
-    fn ask(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node) -> Node {
+    fn ask(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node, limit: usize) -> Node {
         let f = self.formula(q, facts, region);
         let own = self.bits(f);
         let mut factors = vec![f];
         let mut rest = TRUE;
-        for b in self.consistent(region) {
+        for b in self.blocks(region, limit) {
             if shares(&b.bits, &own) {
                 factors.extend(b.factors);
             } else {
@@ -522,7 +540,7 @@ impl<'a> Goals<'a> {
         }
         eprintln!("phase=query_elimination factor_ms={:.3} elimination_ms={:.3}",
             self.time.factors.as_secs_f64() * 1e3, self.time.elimination.as_secs_f64() * 1e3);
-        let hit = self.eliminate(factors, &own).0;
+        let hit = self.eliminate(factors, &own, limit).0;
         let hit = self.eng.bdd.and(hit, rest);
         if q.no { self.eng.bdd.diff(region, hit) } else { hit }
     }
@@ -564,7 +582,7 @@ impl<'a> Goals<'a> {
                 .into_iter()
                 .map(|f| self.eng.bdd.prefix(f, self.first, |l| set.contains(&l)))
                 .collect();
-            let (hit, trail) = self.eliminate(factors, &[]);
+            let (hit, trail) = self.eliminate(factors, &[], CUT);
             assert!(hit != FALSE, "a stable state satisfies the query");
             let mut chosen = TRUE;
             // Read backward, each conjunction has a path within those already chosen,
@@ -702,39 +720,84 @@ impl<'a> Goals<'a> {
     /// A witness of `q` from the small regions of [`Goals::answer`], if they have one.
     pub fn small(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Node> {
         self.probe(facts, |goals, region| {
-            let hit = goals.ask(q, facts, region);
+            let hit = goals.ask(q, facts, region, CUT);
             (hit != FALSE).then_some(hit)
         })
     }
 
-    /// A SAT witness of a positive query in one of the small regions.
-    pub fn sat_small(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Vec<Lit>> {
-        self.probe(facts, |goals, region| goals.sat(q, facts, region))
+    /// Searches the shared and query-specific small regions first.
+    pub fn search_small(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Vec<Lit>> {
+        self.probe(facts, |goals, region| {
+            if q.no {
+                let hit = goals.ask(q, facts, region, usize::MAX);
+                return goals.eng.bdd.witness(hit);
+            }
+            match goals.sat(q, facts, region) {
+                Answer::Sat(path) => Some(path),
+                // An inconclusive small region leaves the full check open.
+                Answer::Unsat | Answer::Unknown => None,
+            }
+        })
     }
 
-    /// A SAT witness of a positive query in the full admitted region.
-    pub fn sat_whole(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Vec<Lit>> {
+    /// Searches all admitted environments after the probes and backward check.
+    pub fn search_whole(&mut self, q: &Query, facts: Option<&[&Candidate]>, class: &[Lit]) -> Answer {
         self.compact();
-        self.sat(q, facts, self.live)
+        let live = self.live;
+        if !q.no {
+            return self.sat(q, facts, live);
+        }
+        let mut factors = Vec::new();
+        self.factors(q, facts, live, &mut factors);
+        // Class bits are disjoint from network and failure bits. Fixing one
+        // representative lets the solver return the final environment.
+        let class: Vec<_> = class.iter().map(|&(i, b)| (self.eng.level(i), b)).collect();
+        let representative = self.eng.bdd.cube(&class);
+        let admitted = self.eng.bdd.and(live, representative);
+        let env = &self.eng.spec.order[..self.eng.spec.bits as usize];
+        eprintln!("phase=smt_export factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
+        let answer = sat::forall(&self.eng.bdd, admitted, &factors, env, self.first..self.next, &mut self.time);
+        if let Answer::Sat(path) = &answer {
+            // Recompute the exact question at the complete returned point.
+            // Its nested stage times belong entirely to confirmation.
+            eprintln!("phase=confirmation");
+            let start = Instant::now();
+            let saved = std::mem::take(&mut self.time);
+            let point = self.eng.bdd.cube(path);
+            let allowed = self.eng.bdd.and(point, admitted) == point;
+            let confirmed = allowed && self.ask(q, None, point, usize::MAX) == point;
+            self.time = saved;
+            self.time.confirm += start.elapsed();
+            let env: String = path.iter().map(|&(_, b)| if b { '1' } else { '0' }).collect();
+            let check = if confirmed { "checked" } else { "mismatch" };
+            eprintln!("phase=confirmed confirm_ms={:.3} witness_env={env} state_check={check}",
+                self.time.confirm.as_secs_f64() * 1e3);
+            assert!(confirmed, "quantified witness fails the exact point check");
+        }
+        answer
     }
 
-    fn sat(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node) -> Option<Vec<Lit>> {
-        assert!(!q.no, "SAT needs an existential query");
+    fn sat(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node) -> Answer {
         if region == FALSE {
-            return None;
+            return Answer::Unsat;
         }
-        let f = self.formula(q, facts, region);
+        let mut roots = vec![self.live, region];
+        self.factors(q, facts, region, &mut roots);
+        eprintln!("phase=cnf_export factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
+        sat::solve(&self.eng.bdd, &roots, self.next, &mut self.time)
+    }
+
+    /// Appends the query condition and each cut agreement in the region.
+    fn factors(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node, roots: &mut Vec<Node>) {
+        roots.push(self.formula(q, facts, region));
         eprintln!("phase=factors");
         let start = Instant::now();
-        let mut roots = vec![self.live, region, f];
         for v in 0..self.cut.len() {
             for i in 0..self.cut[v].len() {
                 roots.push(self.agreement(v, i, region));
             }
         }
         self.time.factors += start.elapsed();
-        eprintln!("phase=cnf_export factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
-        sat::solve(&self.eng.bdd, &roots, self.next, &mut self.time)
     }
 
     fn probe<T>(&mut self, facts: Option<&[&Candidate]>, mut ask: impl FnMut(&mut Self, Node) -> Option<T>) -> Option<T> {
@@ -780,7 +843,7 @@ impl<'a> Goals<'a> {
     pub fn whole(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Node {
         self.compact();
         let live = self.live;
-        self.ask(q, facts, live)
+        self.ask(q, facts, live, CUT)
     }
 }
 

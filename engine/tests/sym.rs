@@ -603,9 +603,26 @@ fn joint_queries_on_ring_gadgets() {
             let (spec, qs) = Spec::parse(&format!("{}query q {line}\n", ring.text(&[])));
             assert_eq!(Spec::parse(&spec.text(&qs)).1[0].terms.len(), qs[0].terms.len(), "{line}: the query line does not round-trip");
             assert_eq!(agree(&spec, &qs[0], None), want, "ring {n}: {line}");
-            assert_eq!(hybrid_search::solve::solve(&spec, &qs, None, 1).answers[0], want, "ring {n}: {line} by solve");
+            assert_eq!(hybrid_search::solve::solve(&spec, &qs, None, 1).answers[0], Some(want), "ring {n}: {line} by solve");
         }
     }
+}
+
+/// A live self-import beats the direct route that produced it. It is enabled
+/// only between the two small probes. The third bit admits the prefix class,
+/// and the fourth is free in every stable-state equation.
+#[test]
+fn quantified_absence_returns_the_mixed_environment() {
+    let (spec, qs) = Spec::parse("sym bits 4 attrs 0 top 2\norigin 1\nfail 0 1\n\
+        assume e2\norder 1 3 2 0\nedge 0 0 1\ncase e0 !e1 : 1>0\nquery stuck no\n");
+    let solve = |k| hybrid_search::solve::solve(&spec, &qs, Some(k), 1);
+    let found = solve(1);
+    assert_eq!(found.how[0], "E");
+    assert_eq!(found.answers[0], Some(true));
+    let (env, state) = found.witness[0].as_ref().unwrap();
+    assert_eq!(&env[..3], &[true, false, true]);
+    assert!(state.is_empty());
+    assert_eq!(solve(0).answers[0], Some(false));
 }
 
 /// Agreements of gadgets apart from each other stay in blocks of their own, while chained
@@ -827,7 +844,8 @@ fn solve_matches_brute_force() {
             .collect();
         let queries: Vec<Query> = queries.into_iter().chain((0..2).map(|_| joint(&mut rng, spec))).collect();
         let sol = solve(spec, &queries, budget, 1 + seed % 2);
-        for (idx, (q, &got)) in queries.iter().zip(&sol.answers).enumerate() {
+        for (idx, (q, answer)) in queries.iter().zip(&sol.answers).enumerate() {
+            let got = answer.expect("the small concrete instance must be decided");
             let want = (0..1u64 << spec.bits).any(|m| {
                 let env: Vec<bool> = (0..spec.bits).map(|i| m >> i & 1 == 1).collect();
                 spec.admits(&env)

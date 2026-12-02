@@ -13,17 +13,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::bdd::stack;
-use crate::goal::{Goals, Times};
+use crate::goal::{Answer, Goals, Times};
 use crate::screen::{Backward, Candidate, WIDE, screen};
 use crate::spec::{Edge, Lit, Query, Spec, classes};
 
 /// The answers to a spec's queries and how they were reached.
 #[derive(Debug, Default)]
 pub struct Solution {
-    pub answers: Vec<bool>,
+    /// Per query, a decision or an inconclusive full-region check.
+    pub answers: Vec<Option<bool>>,
     /// Per query, how it was decided: `f` forward screen, `b` backward check on the whole
     /// spec, and per group asked `B` backward check, `s` a small region, `e` or `E` exact
-    /// questions (without or with a witness); letters with counts.
+    /// questions (without or with a witness), and `?` an inconclusive group.
+    /// Repeated letters carry counts.
     pub how: Vec<String>,
     /// Groups, groups asked, and the largest store.
     pub groups: usize,
@@ -64,7 +66,7 @@ struct Shared<'a> {
     envs: Vec<Vec<Lit>>,
     /// Per query, its candidate facts (`None` when the screen bounds nothing).
     facts: Vec<Option<Vec<Candidate>>>,
-    hits: Mutex<Vec<bool>>,
+    hits: Mutex<Vec<Option<bool>>>,
     witness: Mutex<Vec<Option<(Vec<bool>, Vec<(usize, Vec<bool>)>)>>>,
     how: Mutex<Vec<String>>,
     taken: Mutex<HashSet<Vec<Edge>>>,
@@ -106,7 +108,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     lap("refute", &mut ms);
     let (sigs, envs) = classes(spec).into_iter().unzip();
     lap("classes", &mut ms);
-    let shared = Shared { spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![false; queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
+    let shared = Shared { spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![Some(false); queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
     // A predicate no edge reads changes no answer, so it is left free.
     let readers = spec.readers();
     let mut index: HashMap<Vec<Option<bool>>, usize> = HashMap::new();
@@ -131,7 +133,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let ask: Vec<usize> = {
                         let h = shared.hits.lock().unwrap();
-                        job.open.iter().copied().filter(|&i| !h[i]).collect()
+                        job.open.iter().copied().filter(|&i| h[i] != Some(true)).collect()
                     };
                     if let Some((p, w, c, t)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
                         asked.fetch_add(1, Ordering::Relaxed);
@@ -209,36 +211,39 @@ impl Shared<'_> {
         let mut goals = Goals::new(&special, self.budget);
         eprintln!("setup_ms={:.3}", goals.time.setup.as_secs_f64() * 1e3);
         for &i in ask {
-            if self.hits.lock().unwrap()[i] {
+            if self.hits.lock().unwrap()[i] == Some(true) {
                 continue;
             }
             // Candidate facts realizable in this group.
             let refs: Option<Vec<&Candidate>> = self.facts[i].as_ref().map(|fs| fs.iter().filter(|f| job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))).collect());
             let q = &self.queries[i];
-            let small = if q.no {
-                goals.small(q, refs.as_deref()).map(|a| goals.eng.bdd.witness(a).expect("an answer has an environment"))
-            } else {
-                goals.sat_small(q, refs.as_deref())
-            };
+            let small = goals.search_small(q, refs.as_deref());
             if small.is_none() && refuted(i) {
                 continue;
             }
             let probed = small.is_some();
-            let model = small.or_else(|| {
-                if q.no {
-                    let a = goals.whole(q, refs.as_deref());
-                    goals.eng.bdd.witness(a)
-                } else {
-                    goals.sat_whole(q, refs.as_deref())
+            let class = &self.envs[job.members[0]];
+            let model = small.map(Answer::Sat).unwrap_or_else(|| goals.search_whole(q, refs.as_deref(), class));
+            let path = match model {
+                Answer::Sat(path) => Some(path),
+                Answer::Unsat => None,
+                Answer::Unknown => {
+                    // A witness in another group still decides the whole query.
+                    let mut hits = self.hits.lock().unwrap();
+                    if hits[i] != Some(true) {
+                        hits[i] = None;
+                    }
+                    self.how.lock().unwrap()[i].push('?');
+                    continue;
                 }
-            });
-            let hit = model.is_some();
+            };
+            let hit = path.is_some();
             // A witness is recorded at once, so that no other group asks for it again.
-            if let Some(mut path) = model && self.witness.lock().unwrap()[i].is_none() {
+            if let Some(mut path) = path && self.witness.lock().unwrap()[i].is_none() {
                 let start = std::time::Instant::now();
                 // The specialized spec reads none of the bits its predicates and assume read.
                 // Supply them from the environment of the group's first member.
-                path.extend(self.envs[job.members[0]].iter().map(|&(i, b)| (goals.eng.level(i), b)));
+                path.extend(class.iter().map(|&(i, b)| (goals.eng.level(i), b)));
                 eprintln!("phase=state");
                 let (mut env, state) = goals.state(&path);
                 env.truncate(spec.bits as usize);
@@ -247,7 +252,9 @@ impl Shared<'_> {
                 goals.time.witness += start.elapsed();
                 self.witness.lock().unwrap()[i].get_or_insert((env, state));
             }
-            self.hits.lock().unwrap()[i] |= hit;
+            if hit {
+                self.hits.lock().unwrap()[i] = Some(true);
+            }
             self.how.lock().unwrap()[i].push(if probed { 's' } else if hit { 'E' } else { 'e' });
         }
         Some((goals.eng.bdd.peak, goals.width(), cut_counts(&goals.eng.cut), goals.time))
