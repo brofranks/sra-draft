@@ -39,6 +39,9 @@
 //! different stable states of one environment satisfy different atoms.
 
 
+use std::ops::AddAssign;
+use std::time::{Duration, Instant};
+
 use crate::bdd::{FALSE, Mixed as HashMap, Node, TRUE};
 use crate::screen::Candidate;
 use crate::spec::{Atom, Lit, Query, Spec};
@@ -47,6 +50,24 @@ use crate::sym::Engine;
 /// The number of assumption and priority bits beyond which a spec is refused: quantifying one
 /// bit of a block joins the agreements that read it into one function of all their bits.
 pub const CUT: usize = 32;
+
+/// Cumulative time spent by the exact questions in a group.
+#[derive(Debug, Default)]
+pub struct Times {
+    pub setup: Duration,
+    pub factors: Duration,
+    pub elimination: Duration,
+    pub witness: Duration,
+}
+
+impl AddAssign for Times {
+    fn add_assign(&mut self, other: Self) {
+        self.setup += other.setup;
+        self.factors += other.factors;
+        self.elimination += other.elimination;
+        self.witness += other.witness;
+    }
+}
 
 /// Agreements of cut selections, in one region, that share no assumption or priority bit
 /// with those of the region's other blocks.
@@ -85,6 +106,7 @@ struct Cut {
 /// The questions answered so far over one engine's BDD store.
 pub struct Goals<'a> {
     pub eng: Engine<'a>,
+    pub time: Times,
     /// The admitted environments every query is asked within.
     pub live: Node,
     /// The number of answers a small region decided.
@@ -126,6 +148,7 @@ impl<'a> Goals<'a> {
     /// The empty set of answers for `spec`, within its admitted environments with at most `k`
     /// failures.
     pub fn new(spec: &'a Spec, k: Option<u32>) -> Self {
+        let start = Instant::now();
         let mut eng = Engine::new(spec);
         let live = eng.budget(k);
         let n = spec.origin.len();
@@ -166,7 +189,8 @@ impl<'a> Goals<'a> {
             next = copy + spec.attrs;
         }
         let (delivered, selected) = (vec![HashMap::default(); n], vec![HashMap::default(); n]);
-        Goals { eng, live, small: 0, delivered, selected, into, beaten: vec![Vec::new(); n], read, shared: Vec::new(), work: 0, spot: 0, cut, agree: Vec::new(), prio: HashMap::default(), first, next, wide: 0 }
+        let time = Times { setup: start.elapsed(), ..Times::default() };
+        Goals { eng, time, live, small: 0, delivered, selected, into, beaten: vec![Vec::new(); n], read, shared: Vec::new(), work: 0, spot: 0, cut, agree: Vec::new(), prio: HashMap::default(), first, next, wide: 0 }
     }
 
     /// The routes of rank `x` below `top` that some link delivers to `v`, in the environments
@@ -327,6 +351,8 @@ impl<'a> Goals<'a> {
     /// given, are the screen's candidate routes for `q`'s one atom ([`Query::atom`]), and only
     /// their ranks are asked about.
     fn formula(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node) -> Node {
+        eprintln!("phase=formula");
+        let start = Instant::now();
         let top = self.eng.spec.top;
         let mut any = FALSE;
         for t in &q.terms {
@@ -343,7 +369,20 @@ impl<'a> Goals<'a> {
             }
             any = self.eng.bdd.or(any, all);
         }
+        self.time.factors += start.elapsed();
         any
+    }
+
+    /// Agreement for one cut rank in a region, before any internal bits are joined.
+    fn agreement(&mut self, v: usize, i: usize, region: Node) -> Node {
+        let Cut { x, code, assume, .. } = self.cut[v][i];
+        let g = self.chosen(v, x, region);
+        let named = self.eng.bdd.and(g, assume);
+        let named = self.eng.free(named, x);
+        let held = self.eng.free(g, x);
+        let either = self.eng.bdd.or(code, held);
+        let neither = self.eng.bdd.not(either);
+        self.eng.bdd.or(named, neither)
     }
 
     /// The valuations of the assumption and priority bits, in the environments `region`, that
@@ -359,17 +398,12 @@ impl<'a> Goals<'a> {
         if let Some((_, blocks)) = self.agree.iter().find(|a| a.0 == region) {
             return blocks.clone();
         }
+        eprintln!("phase=factors");
+        let start = Instant::now();
         let mut blocks: Vec<Block> = Vec::new();
         for v in 0..self.cut.len() {
             for i in 0..self.cut[v].len() {
-                let Cut { x, code, assume, .. } = self.cut[v][i];
-                let g = self.chosen(v, x, region);
-                let named = self.eng.bdd.and(g, assume);
-                let named = self.eng.free(named, x);
-                let held = self.eng.free(g, x);
-                let either = self.eng.bdd.or(code, held);
-                let neither = self.eng.bdd.not(either);
-                let agrees = self.eng.bdd.or(named, neither);
+                let agrees = self.agreement(v, i, region);
                 // The blocks sharing a bit with the agreement join it.
                 let mut b = Block { factors: vec![agrees], bits: self.bits(agrees), some: FALSE };
                 let (joined, rest): (Vec<Block>, Vec<Block>) = blocks.into_iter().partition(|c| shares(&c.bits, &b.bits));
@@ -383,6 +417,8 @@ impl<'a> Goals<'a> {
                 blocks.push(b);
             }
         }
+        self.time.factors += start.elapsed();
+        eprintln!("phase=elimination factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
         for b in &mut blocks {
             b.some = self.eliminate(b.factors.clone(), &[]).0;
         }
@@ -408,6 +444,7 @@ impl<'a> Goals<'a> {
     ///
     /// Panics when a step joins more than [`CUT`] bits.
     fn eliminate(&mut self, factors: Vec<Node>, keep: &[u32]) -> (Node, Vec<Node>) {
+        let start = Instant::now();
         let mut fs: Vec<(Node, Vec<u32>)> = factors.into_iter().map(|f| (f, self.bits(f))).collect();
         let mut trail = Vec::new();
         loop {
@@ -437,6 +474,7 @@ impl<'a> Goals<'a> {
         for f in fs {
             hit = self.eng.bdd.and(hit, f.0);
         }
+        self.time.elimination += start.elapsed();
         (hit, trail)
     }
 
@@ -472,6 +510,8 @@ impl<'a> Goals<'a> {
                 rest = self.eng.bdd.and(rest, b.some);
             }
         }
+        eprintln!("phase=query_elimination factor_ms={:.3} elimination_ms={:.3}",
+            self.time.factors.as_secs_f64() * 1e3, self.time.elimination.as_secs_f64() * 1e3);
         let hit = self.eliminate(factors, &own).0;
         let hit = self.eng.bdd.and(hit, rest);
         if q.no { self.eng.bdd.diff(region, hit) } else { hit }

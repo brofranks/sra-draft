@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::bdd::{FALSE, Node, stack};
-use crate::goal::Goals;
+use crate::goal::{Goals, Times};
 use crate::screen::{Backward, Candidate, WIDE, screen};
 use crate::spec::{Edge, Lit, Query, Spec, classes};
 use crate::sym::Engine;
@@ -43,6 +43,8 @@ pub struct Solution {
     /// queries with it, the prefix classes, and the groups (including the screenless check
     /// groups refit, built on first use).
     pub ms: Vec<(&'static str, f64)>,
+    /// Exact work summed across groups. The groups stage above measures wall time.
+    pub time: Times,
 }
 
 /// A group of realizable signatures with some predicates fixed, and the queries that may hold
@@ -79,7 +81,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     let mut lap = |name: &'static str, ms: &mut Vec<(&'static str, f64)>| {
         ms.push((name, clock.elapsed().as_secs_f64() * 1e3));
         // A run stopped from outside shows the stages it finished.
-        eprintln!("stage={name} ms={:.0}", ms.last().unwrap().1);
+        eprintln!("stage={name} ms={:.0} {name}_ms={:.3}", ms.last().unwrap().1, ms.last().unwrap().1);
         clock = std::time::Instant::now();
     };
     let sc = screen(spec, WIDE);
@@ -123,7 +125,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     }
     jobs.sort_by_key(|j| std::cmp::Reverse(j.open.len()));
     let (next, asked, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let stats = Mutex::new(((0u32, 0usize), (0usize, 0usize)));
+    let stats = Mutex::new(((0u32, 0usize), (0usize, 0usize), Times::default()));
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             std::thread::Builder::new().stack_size(stack(spec.order.len())).spawn_scoped(scope, || {
@@ -132,12 +134,13 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
                         let h = shared.hits.lock().unwrap();
                         job.open.iter().copied().filter(|&i| !h[i]).collect()
                     };
-                    if let Some((p, w, c)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
+                    if let Some((p, w, c, t)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
                         asked.fetch_add(1, Ordering::Relaxed);
                         peak.fetch_max(p, Ordering::Relaxed);
-                        let (width, cut) = &mut *stats.lock().unwrap();
+                        let (width, cut, time) = &mut *stats.lock().unwrap();
                         *width = (width.0.max(w.0), width.1.max(w.1));
                         *cut = (cut.0.max(c.0), cut.1.max(c.1));
+                        *time += t;
                     }
                 }
             }).unwrap();
@@ -145,7 +148,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     });
     lap("groups", &mut ms);
     let how = shared.how.into_inner().unwrap().iter().map(|h| counted(h)).collect();
-    let (width, cut) = stats.into_inner().unwrap();
+    let (width, cut, time) = stats.into_inner().unwrap();
     Solution {
         answers: shared.hits.into_inner().unwrap(),
         witness: shared.witness.into_inner().unwrap(),
@@ -156,6 +159,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
         peak: peak.into_inner(),
         width,
         cut,
+        time,
     }
 }
 
@@ -193,8 +197,8 @@ impl Shared<'_> {
     }
 
     /// Asks queries `ask` in `job`, recording witnesses, with the store's peak and the
-    /// group's [width](Goals::width) and cut counts, or `None` when an equal group was taken.
-    fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, (u32, usize), (usize, usize))> {
+    /// group's width, cut counts, and timings, or `None` when an equal group was taken.
+    fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, (u32, usize), (usize, usize), Times)> {
         let spec = self.spec;
         let special = spec.specialize(&job.fixed);
         // Groups with equal specialized edges have equal answers.
@@ -212,7 +216,9 @@ impl Shared<'_> {
             }
             r
         };
+        eprintln!("phase=setup");
         let mut goals = Goals::new(&special, self.budget);
+        eprintln!("setup_ms={:.3}", goals.time.setup.as_secs_f64() * 1e3);
         for &i in ask {
             if self.hits.lock().unwrap()[i] {
                 continue;
@@ -227,18 +233,24 @@ impl Shared<'_> {
             let a = small.unwrap_or_else(|| goals.whole(q, refs.as_deref()));
             // A witness is recorded at once, so that no other group asks for it again.
             if a != FALSE && self.witness.lock().unwrap()[i].is_none() {
+                eprintln!("phase=valuation");
+                let start = std::time::Instant::now();
+                let before = goals.time.factors + goals.time.elimination;
                 let path = self.example(&mut goals.eng, job, a);
                 let path = if q.no { path } else { goals.valuation(q, refs.as_deref(), &path) };
+                eprintln!("phase=state");
                 let (mut env, state) = goals.state(&path);
                 env.truncate(spec.bits as usize);
                 // An answer of a `no` query is environments only, with no state to show.
                 let state = if q.no { Vec::new() } else { state.expect("a consistent valuation settles") };
+                let nested = goals.time.factors + goals.time.elimination - before;
+                goals.time.witness += start.elapsed() - nested;
                 self.witness.lock().unwrap()[i].get_or_insert((env, state));
             }
             self.hits.lock().unwrap()[i] |= a != FALSE;
             self.how.lock().unwrap()[i].push(if small.is_some() { 's' } else if a != FALSE { 'E' } else { 'e' });
         }
-        Some((goals.eng.bdd.peak, goals.width(), cut_counts(&goals.eng.cut)))
+        Some((goals.eng.bdd.peak, goals.width(), cut_counts(&goals.eng.cut), goals.time))
     }
 }
 

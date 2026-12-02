@@ -146,8 +146,11 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     let start = Instant::now();
     let (spec, queries) = spec::Spec::parse(&std::fs::read_to_string(path).unwrap());
     let parsed = start.elapsed();
+    let cut_start = Instant::now();
     let (routers, ranks) = hybrid_search::solve::cut_counts(&spec.cut());
-    eprintln!("static_cut_routers={routers} static_cut_ranks={ranks}");
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    eprintln!("parse_ms={:.3} static_cut_ms={:.3} static_cut_routers={routers} static_cut_ranks={ranks}",
+        ms(parsed), ms(cut_start.elapsed()));
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let sol = hybrid_search::solve::solve(&spec, &queries, budget, threads);
@@ -167,12 +170,16 @@ fn sym_solve(path: &str, budget: Option<u32>) {
         ok += 1;
     }
     let stages: Vec<String> = sol.ms.iter().map(|(s, t)| format!("{s}:{t:.0}")).collect();
-    eprintln!("stages_ms={} check_ms={:.0} witnesses_ok={ok}", stages.join(","), checking.elapsed().as_secs_f64() * 1e3);
+    let check_ms = ms(checking.elapsed());
+    eprintln!("stages_ms={} check_ms={check_ms:.3} witnesses_ok={ok}", stages.join(","));
     let total = (parsed + start.elapsed()).as_secs_f64() * 1e3;
+    let stages = sol.ms.iter().map(|(stage, time)| format!("{stage}_ms={time:.3}")).collect::<Vec<_>>().join(" ");
+    let (setup, factor, elimination, witness) =
+        (ms(sol.time.setup), ms(sol.time.factors), ms(sol.time.elimination), ms(sol.time.witness));
     println!(
-        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers}",
+        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} elimination_ms={elimination:.3} witness_ms={witness:.3} check_ms={check_ms:.3}",
         spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b).count(),
-        parsed.as_millis(), sol.peak, sol.width.0, sol.width.1, sol.cut.0, sol.cut.1,
+        ms(parsed), sol.peak, sol.width.0, sol.width.1, sol.cut.0, sol.cut.1,
     );
 }
 
