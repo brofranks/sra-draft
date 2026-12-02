@@ -65,7 +65,7 @@ set -euo pipefail
 [ -x /repos/.hybrid/venv/bin/python3 ] || python3 -m venv /repos/.hybrid/venv
 /repos/.hybrid/venv/bin/pip install -q z3-solver==4.16.0.0 automata-lib==9.2.0 cached_method==0.1.0 frozendict==2.5.1 networkx==3.7 typing_extensions==4.16.0
 cd engine && cargo build --release --examples 2>&1 | tail -1
-rustc -V; /repos/.hybrid/venv/bin/python3 -V; nproc; free -g | head -2'
+rustc -V; /repos/.hybrid/venv/bin/python3 -V; nproc; free -g | sed -n "1,2p"'
 EOF
     ;;
 run)

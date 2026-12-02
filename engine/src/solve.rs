@@ -123,7 +123,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     }
     jobs.sort_by_key(|j| std::cmp::Reverse(j.open.len()));
     let (next, asked, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let stats = Mutex::new(((0, 0), (0, 0)));
+    let stats = Mutex::new(((0u32, 0usize), (0usize, 0usize)));
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             std::thread::Builder::new().stack_size(stack(spec.order.len())).spawn_scoped(scope, || {
