@@ -43,6 +43,7 @@ use std::ops::AddAssign;
 use std::time::{Duration, Instant};
 
 use crate::bdd::{FALSE, Mixed as HashMap, Node, TRUE};
+use crate::sat;
 use crate::screen::Candidate;
 use crate::spec::{Atom, Lit, Query, Spec};
 use crate::sym::Engine;
@@ -58,6 +59,9 @@ pub struct Times {
     pub factors: Duration,
     pub elimination: Duration,
     pub witness: Duration,
+    pub cnf: Duration,
+    pub sat_wall: Duration,
+    pub sat_startup: Duration,
 }
 
 impl AddAssign for Times {
@@ -66,6 +70,9 @@ impl AddAssign for Times {
         self.factors += other.factors;
         self.elimination += other.elimination;
         self.witness += other.witness;
+        self.cnf += other.cnf;
+        self.sat_wall += other.sat_wall;
+        self.sat_startup += other.sat_startup;
     }
 }
 
@@ -695,6 +702,50 @@ impl<'a> Goals<'a> {
 
     /// A witness of `q` from the small regions of [`Goals::answer`], if they have one.
     pub fn small(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Node> {
+        self.probe(facts, |goals, region| {
+            let hit = goals.ask(q, facts, region);
+            (hit != FALSE).then_some(hit)
+        })
+    }
+
+    /// A SAT witness of a positive query in one of the small regions.
+    pub fn sat_small(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Vec<Lit>> {
+        self.probe(facts, |goals, region| goals.sat(q, facts, region))
+    }
+
+    /// A SAT witness of a positive query in the full admitted region.
+    pub fn sat_whole(&mut self, q: &Query, facts: Option<&[&Candidate]>) -> Option<Vec<Lit>> {
+        self.compact();
+        self.sat(q, facts, self.live)
+    }
+
+    fn sat(&mut self, q: &Query, facts: Option<&[&Candidate]>, region: Node) -> Option<Vec<Lit>> {
+        assert!(!q.no, "SAT needs an existential query");
+        if region == FALSE {
+            return None;
+        }
+        let f = self.formula(q, facts, region);
+        eprintln!("phase=factors");
+        let start = Instant::now();
+        let mut roots = vec![self.live, region, f];
+        for v in 0..self.cut.len() {
+            for i in 0..self.cut[v].len() {
+                roots.push(self.agreement(v, i, region));
+            }
+        }
+        self.time.factors += start.elapsed();
+        eprintln!("phase=cnf_export factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
+        let start = Instant::now();
+        let mut cnf = Vec::new();
+        self.eng.bdd.dimacs(&roots, self.next, &mut cnf).expect("DIMACS must be written");
+        self.time.cnf += start.elapsed();
+        eprintln!("phase=sat_startup cnf_ms={:.3}", self.time.cnf.as_secs_f64() * 1e3);
+        let model = sat::solve(cnf, self.next, &mut self.time);
+        eprintln!("sat_wall_ms={:.3}", self.time.sat_wall.as_secs_f64() * 1e3);
+        model
+    }
+
+    fn probe<T>(&mut self, facts: Option<&[&Candidate]>, mut ask: impl FnMut(&mut Self, Node) -> Option<T>) -> Option<T> {
         self.compact();
         if self.shared.is_empty() {
             self.shared = vec![self.point(&[], false), self.point(&[], true)];
@@ -708,11 +759,11 @@ impl<'a> Goals<'a> {
         for k in 0..if own { 4 } else { 2 } {
             let before = self.work;
             let point = if k < 2 { self.shared[k] } else { self.point(around, k == 3) };
-            let hit = self.ask(q, facts, point);
+            let hit = ask(self, point);
             self.spot += if k >= 2 { self.work - before } else { 0 };
-            if hit != FALSE {
+            if hit.is_some() {
                 self.small += 1;
-                return Some(hit);
+                return hit;
             }
         }
         None

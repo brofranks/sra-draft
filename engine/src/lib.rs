@@ -2,6 +2,7 @@
 
 pub mod bdd;
 pub mod goal;
+mod sat;
 pub mod scenario;
 pub mod screen;
 pub mod search;

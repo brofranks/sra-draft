@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::io::{self, Write};
 
 /// A multiplicative hasher for the store's small integer keys, which SipHash would make the
 /// dominant cost of every operation.
@@ -111,6 +112,40 @@ impl Bdd {
     /// The number of nodes in the store, terminals included.
     pub fn size(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Writes a DIMACS conjunction of `roots`, reserving IDs 1 through `levels` for levels.
+    ///
+    /// Each reachable decision node gets one Tseitin variable shared by all the roots.
+    /// Two unit variables represent the terminals.
+    pub fn dimacs(&self, roots: &[Node], levels: u32, out: &mut impl Write) -> io::Result<()> {
+        let levels = i64::from(levels);
+        let mut ids = Mixed::default();
+        ids.insert(FALSE, levels + 1);
+        ids.insert(TRUE, levels + 2);
+        let mut stack = roots.to_vec();
+        let mut nodes = Vec::new();
+        while let Some(f) = stack.pop() {
+            if ids.contains_key(&f) {
+                continue;
+            }
+            let (_, lo, hi) = self.nodes[f as usize];
+            ids.insert(f, levels + 3 + nodes.len() as i64);
+            nodes.push(f);
+            stack.extend([lo, hi]);
+        }
+        writeln!(out, "p cnf {} {}", levels + ids.len() as i64, 2 + roots.len() + 4 * nodes.len())?;
+        writeln!(out, "-{} 0\n{} 0", ids[&FALSE], ids[&TRUE])?;
+        for f in nodes {
+            let (v, lo, hi) = self.nodes[f as usize];
+            let (x, y, lo, hi) = (i64::from(v) + 1, ids[&f], ids[&lo], ids[&hi]);
+            // The two pairs enforce y = hi at x and y = lo at !x.
+            writeln!(out, "{x} {lo} -{y} 0\n{x} -{lo} {y} 0\n-{x} {hi} -{y} 0\n-{x} -{hi} {y} 0")?;
+        }
+        for f in roots {
+            writeln!(out, "{} 0", ids[f])?;
+        }
+        Ok(())
     }
 
     /// Whether the store has grown enough since the last compaction to compact it.

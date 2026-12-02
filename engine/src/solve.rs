@@ -12,11 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::bdd::{FALSE, Node, stack};
+use crate::bdd::stack;
 use crate::goal::{Goals, Times};
 use crate::screen::{Backward, Candidate, WIDE, screen};
 use crate::spec::{Edge, Lit, Query, Spec, classes};
-use crate::sym::Engine;
 
 /// The answers to a spec's queries and how they were reached.
 #[derive(Debug, Default)]
@@ -181,16 +180,6 @@ fn counted(letters: &str) -> String {
 }
 
 impl Shared<'_> {
-    /// A satisfying path of `found`, an answer of `job`'s specialized spec in `eng`'s store,
-    /// with the environment of `job`'s first member. The specialized spec reads none of the
-    /// bits its predicates and `assume` read ([`Spec::specialize`]), so that environment
-    /// supplies them.
-    fn example(&self, eng: &mut Engine, job: &Job, found: Node) -> Vec<Lit> {
-        let mut path = eng.bdd.witness(found).expect("an answer has an environment");
-        path.extend(self.envs[job.members[0]].iter().map(|&(i, b)| (eng.level(i), b)));
-        path
-    }
-
     /// Whether query `i` may hold in `job`: some candidate fact is realizable among its members.
     fn open(&self, i: usize, job: &Job) -> bool {
         self.facts[i].as_ref().is_none_or(|fs| fs.iter().any(|f| job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))))
@@ -226,29 +215,40 @@ impl Shared<'_> {
             // Candidate facts realizable in this group.
             let refs: Option<Vec<&Candidate>> = self.facts[i].as_ref().map(|fs| fs.iter().filter(|f| job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))).collect());
             let q = &self.queries[i];
-            let small = goals.small(q, refs.as_deref());
+            let small = if q.no {
+                goals.small(q, refs.as_deref()).map(|a| goals.eng.bdd.witness(a).expect("an answer has an environment"))
+            } else {
+                goals.sat_small(q, refs.as_deref())
+            };
             if small.is_none() && refuted(i) {
                 continue;
             }
-            let a = small.unwrap_or_else(|| goals.whole(q, refs.as_deref()));
+            let probed = small.is_some();
+            let model = small.or_else(|| {
+                if q.no {
+                    let a = goals.whole(q, refs.as_deref());
+                    goals.eng.bdd.witness(a)
+                } else {
+                    goals.sat_whole(q, refs.as_deref())
+                }
+            });
+            let hit = model.is_some();
             // A witness is recorded at once, so that no other group asks for it again.
-            if a != FALSE && self.witness.lock().unwrap()[i].is_none() {
-                eprintln!("phase=valuation");
+            if let Some(mut path) = model && self.witness.lock().unwrap()[i].is_none() {
                 let start = std::time::Instant::now();
-                let before = goals.time.factors + goals.time.elimination;
-                let path = self.example(&mut goals.eng, job, a);
-                let path = if q.no { path } else { goals.valuation(q, refs.as_deref(), &path) };
+                // The specialized spec reads none of the bits its predicates and assume read.
+                // Supply them from the environment of the group's first member.
+                path.extend(self.envs[job.members[0]].iter().map(|&(i, b)| (goals.eng.level(i), b)));
                 eprintln!("phase=state");
                 let (mut env, state) = goals.state(&path);
                 env.truncate(spec.bits as usize);
                 // An answer of a `no` query is environments only, with no state to show.
                 let state = if q.no { Vec::new() } else { state.expect("a consistent valuation settles") };
-                let nested = goals.time.factors + goals.time.elimination - before;
-                goals.time.witness += start.elapsed() - nested;
+                goals.time.witness += start.elapsed();
                 self.witness.lock().unwrap()[i].get_or_insert((env, state));
             }
-            self.hits.lock().unwrap()[i] |= a != FALSE;
-            self.how.lock().unwrap()[i].push(if small.is_some() { 's' } else if a != FALSE { 'E' } else { 'e' });
+            self.hits.lock().unwrap()[i] |= hit;
+            self.how.lock().unwrap()[i].push(if probed { 's' } else if hit { 'E' } else { 'e' });
         }
         Some((goals.eng.bdd.peak, goals.width(), cut_counts(&goals.eng.cut), goals.time))
     }
