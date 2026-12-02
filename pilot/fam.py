@@ -2,13 +2,17 @@
 and prefers its successor's, rank 0), m of them disjoint or chained, optionally beside one
 unrelated BAD GADGET (ring of 3). Every import edge has its own failure bit.
 
-Usage: fam.py <ring|apart|chain|clique|grid|diamond> <size> <odd 0|1> <out> [joint-miss]
+Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss]
   ring n: one ring of n routers. apart m / chain m: m DISAGREE gadgets (rings of 2);
   chain adds gadget i router 0 -> gadget i+1 router 0, which offers rank 0 for the
   sender's direct route.
   clique m / grid n: bidirectional imports between the first routers of adjacent
   gadgets, in a complete graph of m gadgets or an n-by-n square grid.
   diamond n: n serial two-arm diamonds with fixed-length routes and no odd gadget.
+  attrs n / attrs-constant n: one DISAGREE gadget with n attribute bits, with
+  symbolic or constant origins and the same rewrites. Use n >= 2.
+  exclusive n / exclusive-shared n: a selector enables one of n DISAGREE
+  gadgets. Shared gadgets overlap along a path of n+1 routers.
   joint-miss adds a known-unsatisfiable joint some query for the exact solver.
 """
 import itertools
@@ -33,12 +37,56 @@ def diamond(size, miss):
     return lines
 
 
+def attributes(width, constant, miss):
+    """Rewrites one bit and passes the remaining attributes through either import."""
+    a, b = width, width + 1
+    # Interleave the injected bits with their attributes. The cut copies keep the engine's order.
+    order = [*range(0, 2 * width, 2), 2 * width, 2 * width + 1, *range(1, 2 * width, 2)]
+    lines = [f"sym bits {width + 2} attrs {width} top 2", "origin 1 1",
+             f"fail {a} {b}", "order " + " ".join(map(str, order))]
+    if not constant:
+        inject = " ".join(f"{i} {i}" for i in range(width))
+        lines += [f"inject 0 {inject}", f"inject 1 {inject}"]
+    last = width - 1
+    lines += ["edge 1 0 1", f"case e{a} : 1>0;a0=1",
+              "edge 0 1 1", f"case e{b} : 1>0;a0=0",
+              f"query joint 0 0 : a0 !a{last} & 1 1 : !a{last}", "query stuck no"]
+    if miss:
+        lines.append(f"query joint_miss 0 0 : a0 !a{last} & 1 1 : a{last}")
+    return lines
+
+
+def exclusive(size, shared, miss):
+    """Enables both directions of at most one gadget, with two shared failure bits."""
+    bits = (size - 1).bit_length()
+    n = size + 1 if shared else 2 * size
+    lines = [f"sym bits {bits + 2} attrs 0 top 2", "origin " + " ".join(["1"] * n),
+             f"fail {bits} {bits + 1}"]
+    for i in range(size):
+        a = i if shared else 2 * i
+        b = a + 1
+        code = " ".join(f"{'' if i >> j & 1 else '!'}e{j}" for j in range(bits))
+        lines += [f"edge {b} {a} 1", f"case e{bits} {code} : 1>0",
+                  f"edge {a} {b} 1", f"case e{bits + 1} {code} : 1>0"]
+    lines += ["query joint 0 0 & 1 1", "query stuck no"]
+    if miss:
+        lines.append("query joint_miss 0 0 & 1 0")
+    return lines
+
+
 kind, size, odd, out = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
 miss = sys.argv[5:] == ["joint-miss"]
 assert size > 0 and (not sys.argv[5:] or miss)
-if kind == "diamond":
-    assert not odd, "diamond has no odd gadget"
-    open(out, "w").write("\n".join(diamond(size, miss)) + "\n")
+if kind in ("diamond", "attrs", "attrs-constant", "exclusive", "exclusive-shared"):
+    assert not odd, f"{kind} has no odd gadget"
+    if kind == "diamond":
+        lines = diamond(size, miss)
+    elif kind.startswith("attrs"):
+        assert size >= 2
+        lines = attributes(size, kind == "attrs-constant", miss)
+    else:
+        lines = exclusive(size, kind == "exclusive-shared", miss)
+    open(out, "w").write("\n".join(lines) + "\n")
     sys.exit()
 
 m = size * size if kind == "grid" else size
@@ -55,12 +103,10 @@ if kind == "chain":
     for g in range(size - 1):
         edges.append((first[g], first[g + 1], "1>0"))
 if kind in ("clique", "grid"):
-    for a, b in itertools.combinations(range(m), 2):
-        if kind == "grid":
-            ar, ac = divmod(a, size)
-            br, bc = divmod(b, size)
-            if abs(ar - br) + abs(ac - bc) != 1:
-                continue
+    pairs = (itertools.combinations(range(m), 2) if kind == "clique" else
+             ((a, b) for a in range(m) for b in (a + 1, a + size)
+              if (b == a + 1 and b // size == a // size) or (b == a + size and b < m)))
+    for a, b in pairs:
         edges.extend([(first[a], first[b], "1>0"), (first[b], first[a], "1>0")])
 lines = [f"sym bits {len(edges)} attrs 0 top 2", "origin " + " ".join(["1"] * n)]
 if kind == "chain":

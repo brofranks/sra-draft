@@ -146,6 +146,9 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     let start = Instant::now();
     let (spec, queries) = spec::Spec::parse(&std::fs::read_to_string(path).unwrap());
     let parsed = start.elapsed();
+    let (routers, ranks) = hybrid_search::solve::cut_counts(&spec.cut());
+    eprintln!("static_cut_routers={routers} static_cut_ranks={ranks}");
+    let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let sol = hybrid_search::solve::solve(&spec, &queries, budget, threads);
     let answers: String = sol.answers.iter().map(|&b| if b { '1' } else { '0' }).collect();
@@ -165,8 +168,7 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     }
     let stages: Vec<String> = sol.ms.iter().map(|(s, t)| format!("{s}:{t:.0}")).collect();
     eprintln!("stages_ms={} check_ms={:.0} witnesses_ok={ok}", stages.join(","), checking.elapsed().as_secs_f64() * 1e3);
-    let total = start.elapsed().as_secs_f64() * 1e3;
-    let (routers, ranks) = hybrid_search::solve::cut_counts(&spec.cut());
+    let total = (parsed + start.elapsed()).as_secs_f64() * 1e3;
     println!(
         "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers}",
         spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b).count(),

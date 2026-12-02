@@ -1,8 +1,11 @@
-"""Independent answers for clique sizes 2 and 3, grid side 2, and any diamond size.
+"""Independent answers for the synthetic routing families.
 
-Usage: families.py <clique|grid|diamond> <size> <odd 0|1> <budget|none> [joint-miss]
+Usage: families.py <family> <size> <odd 0|1> <budget|none> [joint-miss|sweep]
 Answers follow the generator's query order. The coupled reference enumerates link
 failures and first-router ranks. The second-router rank is determined by those.
+Full coupled references cover cliques of size 2 and 3 and a grid of side 2.
+The attribute reference enumerates up to width 8. The sweep mode prints named
+answers and leaves an answer absent when there is no independent reference.
 """
 
 from itertools import combinations, product
@@ -41,15 +44,63 @@ def coupled(kind, size, odd, budget):
     return hit + [stuck]
 
 
+def attributes(width, constant, budget):
+    """Enumerates direct attributes and choices, applying rewrites to imported routes."""
+    hit = [False, False, False]
+    last = 1 << (width - 1)
+    for live in product((False, True), repeat=2):
+        if budget != "none" and live.count(False) > int(budget):
+            continue
+        for direct in range(1 if constant else 1 << width):
+            stable = False
+            for a, b in product((0, 1), repeat=2):
+                if a != 1 - (live[0] and b == 1) or b != 1 - (live[1] and a == 1):
+                    continue
+                stable = True
+                if (a, b) == (0, 1):
+                    imported = direct | 1
+                    hit[0] |= bool(imported & 1) and not (imported & last or direct & last)
+                    hit[2] |= bool(imported & 1) and not imported & last and bool(direct & last)
+            hit[1] |= not stable
+    return hit
+
+
 kind, size, odd, budget = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
+sweep = sys.argv[5:] == ["sweep"]
+joint = stuck = None
+miss = False
 if kind == "diamond":
     assert size > 0 and not odd
     # All links up witnesses joint reachability. Cutting both arms at any one
     # diamond takes two failures. Every environment has a unique stable state.
     answers = [True, budget == "none" or int(budget) >= 2, False]
-else:
-    assert (kind, size) in {("clique", 2), ("clique", 3), ("grid", 2)}
+    joint, stuck = answers[0], answers[-1]
+elif (kind, size) in {("clique", 2), ("clique", 3), ("grid", 2)}:
     answers = coupled(kind, size, odd, budget)
+    joint, stuck = answers[-2:]
+elif kind in ("attrs", "attrs-constant") and 2 <= size <= 8:
+    assert not odd
+    joint, stuck, miss = attributes(size, kind == "attrs-constant", budget)
+    answers = [joint, stuck]
+elif kind in ("exclusive", "exclusive-shared"):
+    assert size > 0 and not odd
+    # At most one pair imports. The all-up first pair can take ranks 0 and 1,
+    # and a pair with either link down still has a stable state.
+    joint, stuck = True, False
+    answers = [joint, stuck]
+elif sweep and kind in ("chain", "apart"):
+    assert size >= 2 and not odd
+    # Each gadget has a stable state for any input. With all links up choose
+    # rank 0 at the first router of each gadget except the last, which can take 1.
+    joint, stuck = True, False
+elif not sweep or kind not in ("clique", "grid", "attrs", "attrs-constant"):
+    raise ValueError(f"no reference for {kind} size {size}")
+
+if sweep:
+    # The joint miss conflicts with a single import or a preserved attribute.
+    print(" ".join(f"{name}={int(answer)}" for name, answer in
+                   (("joint", joint), ("joint_miss", miss), ("stuck", stuck)) if answer is not None))
+    sys.exit()
 if sys.argv[5:] == ["joint-miss"]:
-    answers.append(False)
+    answers.append(miss)
 print("answers=" + "".join(str(int(x)) for x in answers))
