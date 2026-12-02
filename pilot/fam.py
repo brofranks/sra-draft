@@ -2,7 +2,7 @@
 and prefers its successor's, rank 0), m of them disjoint or chained, optionally beside one
 unrelated BAD GADGET (ring of 3). Every import edge has its own failure bit.
 
-Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss]
+Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss|legacy]
   ring n: one ring of n routers. apart m / chain m: m DISAGREE gadgets (rings of 2);
   chain adds gadget i router 0 -> gadget i+1 router 0, which offers rank 0 for the
   sender's direct route.
@@ -14,6 +14,8 @@ Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss]
   exclusive n / exclusive-shared n: a selector enables one of n DISAGREE
   gadgets. Shared gadgets overlap along a path of n+1 routers.
   joint-miss adds a known-unsatisfiable joint some query for the exact solver.
+  legacy emits numeric cubes and dense rank tables for an unbudgeted run on
+  at most 64 environment bits. The only query is the first atom of joint.
 """
 import itertools
 import sys
@@ -74,9 +76,45 @@ def exclusive(size, shared, miss):
     return lines
 
 
+def legacy(lines):
+    """The generated attribute-free cases in the legacy pilot's unbudgeted format."""
+    header = lines[0].split()
+    bits, attrs, top = map(int, header[2::2])
+    if bits > 64 or attrs:
+        raise ValueError("legacy needs at most 64 environment bits and no attributes")
+    yield f"bits {bits} top {top}"
+    for line in lines[1:]:
+        w = line.split()
+        if w[0] in ("origin", "edge"):
+            yield line
+        elif w[0] == "case":
+            colon = w.index(":")
+            mask = value = 0
+            for lit in w[1:colon]:
+                bit = 1 << int(lit.lstrip("!")[1:])
+                mask |= bit
+                if lit[0] != "!":
+                    value |= bit
+            table = [str(top)] * (top + 1)
+            for entry in w[colon + 1:]:
+                src, dst = entry.split(">")
+                table[int(src)] = dst
+            yield f"case {mask} {value} " + " ".join(table)
+        elif w[:2] == ["query", "joint"]:
+            yield f"query best:{w[2]} {w[2]} {w[3]}"
+        # Variable order and the choice of failable bits have no effect on an unbudgeted answer.
+
+
+def emit(lines):
+    if sys.argv[5:] == ["legacy"]:
+        lines = legacy(lines)
+    with open(out, "w") as f:
+        f.writelines(line + "\n" for line in lines)
+
+
 kind, size, odd, out = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
 miss = sys.argv[5:] == ["joint-miss"]
-assert size > 0 and (not sys.argv[5:] or miss)
+assert size > 0 and sys.argv[5:] in ([], ["joint-miss"], ["legacy"])
 if kind in ("diamond", "attrs", "attrs-constant", "exclusive", "exclusive-shared"):
     assert not odd, f"{kind} has no odd gadget"
     if kind == "diamond":
@@ -86,7 +124,7 @@ if kind in ("diamond", "attrs", "attrs-constant", "exclusive", "exclusive-shared
         lines = attributes(size, kind == "attrs-constant", miss)
     else:
         lines = exclusive(size, kind == "exclusive-shared", miss)
-    open(out, "w").write("\n".join(lines) + "\n")
+    emit(lines)
     sys.exit()
 
 m = size * size if kind == "grid" else size
@@ -129,4 +167,4 @@ if miss:
     # The first ring edge prevents its two endpoints from both taking rank 0.
     other = "1 0" if rings[0] > 1 else "0 1"
     lines.append(f"query joint_miss 0 0 & {other}")
-open(out, "w").write("\n".join(lines) + "\n")
+emit(lines)
