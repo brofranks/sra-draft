@@ -33,6 +33,8 @@ pub struct Solution {
     /// The most assumption and priority bits a group allocated, and the most one of its
     /// blocks joined.
     pub width: (u32, usize),
+    /// The largest cut router and rank counts among groups reached.
+    pub cut: (usize, usize),
     /// Per satisfiable query, one admitted environment where it holds and a stable state there
     /// that satisfies it, for checking against the concrete semantics. A `no` query's state
     /// is empty, since none exists.
@@ -121,7 +123,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     }
     jobs.sort_by_key(|j| std::cmp::Reverse(j.open.len()));
     let (next, asked, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let width = Mutex::new((0, 0));
+    let stats = Mutex::new(((0, 0), (0, 0)));
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             std::thread::Builder::new().stack_size(stack(spec.order.len())).spawn_scoped(scope, || {
@@ -130,11 +132,12 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
                         let h = shared.hits.lock().unwrap();
                         job.open.iter().copied().filter(|&i| !h[i]).collect()
                     };
-                    if let Some((p, w)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
+                    if let Some((p, w, c)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
                         asked.fetch_add(1, Ordering::Relaxed);
                         peak.fetch_max(p, Ordering::Relaxed);
-                        let mut most = width.lock().unwrap();
-                        *most = (most.0.max(w.0), most.1.max(w.1));
+                        let (width, cut) = &mut *stats.lock().unwrap();
+                        *width = (width.0.max(w.0), width.1.max(w.1));
+                        *cut = (cut.0.max(c.0), cut.1.max(c.1));
                     }
                 }
             }).unwrap();
@@ -142,6 +145,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     });
     lap("groups", &mut ms);
     let how = shared.how.into_inner().unwrap().iter().map(|h| counted(h)).collect();
+    let (width, cut) = stats.into_inner().unwrap();
     Solution {
         answers: shared.hits.into_inner().unwrap(),
         witness: shared.witness.into_inner().unwrap(),
@@ -150,7 +154,8 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
         groups: jobs.len(),
         asked: asked.into_inner(),
         peak: peak.into_inner(),
-        width: width.into_inner().unwrap(),
+        width,
+        cut,
     }
 }
 
@@ -188,8 +193,8 @@ impl Shared<'_> {
     }
 
     /// Asks queries `ask` in `job`, recording witnesses, with the store's peak and the
-    /// group's [width](Goals::width); `None` when an equal group was taken.
-    fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, (u32, usize))> {
+    /// group's [width](Goals::width) and cut counts, or `None` when an equal group was taken.
+    fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, (u32, usize), (usize, usize))> {
         let spec = self.spec;
         let special = spec.specialize(&job.fixed);
         // Groups with equal specialized edges have equal answers.
@@ -233,6 +238,11 @@ impl Shared<'_> {
             self.hits.lock().unwrap()[i] |= a != FALSE;
             self.how.lock().unwrap()[i].push(if small.is_some() { 's' } else if a != FALSE { 'E' } else { 'e' });
         }
-        Some((goals.eng.bdd.peak, goals.width()))
+        Some((goals.eng.bdd.peak, goals.width(), cut_counts(&goals.eng.cut)))
     }
+}
+
+/// The numbers of routers and ranks in a cut.
+pub fn cut_counts(cut: &[Vec<usize>]) -> (usize, usize) {
+    (cut.iter().filter(|r| !r.is_empty()).count(), cut.iter().map(Vec::len).sum())
 }

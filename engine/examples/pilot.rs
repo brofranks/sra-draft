@@ -165,10 +165,12 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     }
     let stages: Vec<String> = sol.ms.iter().map(|(s, t)| format!("{s}:{t:.0}")).collect();
     eprintln!("stages_ms={} check_ms={:.0} witnesses_ok={ok}", stages.join(","), checking.elapsed().as_secs_f64() * 1e3);
+    let total = start.elapsed().as_secs_f64() * 1e3;
+    let (routers, ranks) = hybrid_search::solve::cut_counts(&spec.cut());
     println!(
-        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={} total_ms={:.1} peak={} inner={} block={} answers={answers}",
+        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers}",
         spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b).count(),
-        parsed.as_millis(), start.elapsed().as_secs_f64() * 1e3, sol.peak, sol.width.0, sol.width.1,
+        parsed.as_millis(), sol.peak, sol.width.0, sol.width.1, sol.cut.0, sol.cut.1,
     );
 }
 

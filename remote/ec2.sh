@@ -15,10 +15,11 @@
 #
 # HYBRID_EC2_HOST selects the host (default ec2spot-agent-hybrid). Nothing is deleted on either
 # side; results written on the host stay there until pulled.
+# HS selects the absolute source and build path beneath /repos on both sides.
 set -euo pipefail
 
 HOST=${HYBRID_EC2_HOST:-ec2spot-agent-hybrid}
-HS=/repos/workspaces/symbolic-relational-algebra/hybrid-search
+HS=${HS:-/repos/workspaces/symbolic-relational-algebra/hybrid-search}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 IMAGE=sra-ec2-smoke:2026-09-14
 NAME=hybrid
@@ -41,8 +42,8 @@ push)
     # Sources only: build output, the local aarch64 venv, and local results never cross.
     # --update keeps files that are newer on the host, such as specs translated there.
     rsync -aRu --no-owner --no-group -e "${SSH[*]}" \
-        --exclude='target*/' --exclude='.venv/' --exclude='results/' --exclude='__pycache__/' \
-        /repos/./workspaces/symbolic-relational-algebra/hybrid-search \
+        --exclude='.git' --exclude='target*/' --exclude='.venv/' --exclude='results/' --exclude='__pycache__/' \
+        "/repos/./${HS#/repos/}" \
         /repos/./symbolic-bgp/main/src \
         /repos/./symbolic-bgp/main/benchmarks/internet2_as_path \
         /repos/./workspaces/symrib/experiments/change-zone/artifacts/cohorts/native-re1-current-20260724-r2/inputs/baseline \
@@ -60,7 +61,7 @@ docker run -d --name $NAME -v /repos:/repos --user 1000:1000 --security-opt labe
     -e PYTHONPATH=/repos/symbolic-bgp/main/src \\
     --entrypoint sleep $IMAGE infinity >/dev/null
 docker exec $NAME bash -c '
-set -eu
+set -euo pipefail
 [ -x /repos/.hybrid/venv/bin/python3 ] || python3 -m venv /repos/.hybrid/venv
 /repos/.hybrid/venv/bin/pip install -q z3-solver==4.16.0.0 automata-lib==9.2.0 cached_method==0.1.0 frozendict==2.5.1 networkx==3.7 typing_extensions==4.16.0
 cd engine && cargo build --release --examples 2>&1 | tail -1
