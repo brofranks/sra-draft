@@ -176,10 +176,11 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     let stages = sol.ms.iter().map(|(stage, time)| format!("{stage}_ms={time:.3}")).collect::<Vec<_>>().join(" ");
     let (setup, factor, elimination, witness) =
         (ms(sol.time.setup), ms(sol.time.factors), ms(sol.time.elimination), ms(sol.time.witness));
-    let (cnf, sat_wall, sat_startup) = (ms(sol.time.cnf), ms(sol.time.sat_wall), ms(sol.time.sat_startup));
+    let (cnf, sat_wall) = (ms(sol.time.cnf), ms(sol.time.sat_wall));
+    let (vars, clauses) = (sol.time.cnf_vars, sol.time.cnf_clauses);
     let decode_check = witness + check_ms;
     println!(
-        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} elimination_ms={elimination:.3} witness_ms={witness:.3} check_ms={check_ms:.3} cnf_ms={cnf:.3} sat_wall_ms={sat_wall:.3} sat_startup_ms={sat_startup:.3} decode_check_ms={decode_check:.3}",
+        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} elimination_ms={elimination:.3} witness_ms={witness:.3} check_ms={check_ms:.3} cnf_ms={cnf:.3} sat_wall_ms={sat_wall:.3} cnf_vars={vars} cnf_clauses={clauses} decode_check_ms={decode_check:.3}",
         spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b).count(),
         ms(parsed), sol.peak, sol.width.0, sol.width.1, sol.cut.0, sol.cut.1,
     );

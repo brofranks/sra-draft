@@ -118,7 +118,7 @@ impl Bdd {
     ///
     /// Each reachable decision node gets one Tseitin variable shared by all the roots.
     /// Two unit variables represent the terminals.
-    pub fn dimacs(&self, roots: &[Node], levels: u32, out: &mut impl Write) -> io::Result<()> {
+    pub fn dimacs(&self, roots: &[Node], levels: u32, out: &mut impl Write) -> io::Result<(usize, usize)> {
         let levels = i64::from(levels);
         let mut ids = Mixed::default();
         ids.insert(FALSE, levels + 1);
@@ -134,7 +134,9 @@ impl Bdd {
             nodes.push(f);
             stack.extend([lo, hi]);
         }
-        writeln!(out, "p cnf {} {}", levels + ids.len() as i64, 2 + roots.len() + 4 * nodes.len())?;
+        let vars = levels as usize + ids.len();
+        let clauses = 2 + roots.len() + 4 * nodes.len();
+        writeln!(out, "p cnf {vars} {clauses}")?;
         writeln!(out, "-{} 0\n{} 0", ids[&FALSE], ids[&TRUE])?;
         for f in nodes {
             let (v, lo, hi) = self.nodes[f as usize];
@@ -145,7 +147,7 @@ impl Bdd {
         for f in roots {
             writeln!(out, "{} 0", ids[f])?;
         }
-        Ok(())
+        Ok((vars, clauses))
     }
 
     /// Whether the store has grown enough since the last compaction to compact it.

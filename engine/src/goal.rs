@@ -61,7 +61,9 @@ pub struct Times {
     pub witness: Duration,
     pub cnf: Duration,
     pub sat_wall: Duration,
-    pub sat_startup: Duration,
+    /// DIMACS header counts summed over solver calls.
+    pub cnf_vars: usize,
+    pub cnf_clauses: usize,
 }
 
 impl AddAssign for Times {
@@ -72,7 +74,8 @@ impl AddAssign for Times {
         self.witness += other.witness;
         self.cnf += other.cnf;
         self.sat_wall += other.sat_wall;
-        self.sat_startup += other.sat_startup;
+        self.cnf_vars += other.cnf_vars;
+        self.cnf_clauses += other.cnf_clauses;
     }
 }
 
@@ -731,14 +734,7 @@ impl<'a> Goals<'a> {
         }
         self.time.factors += start.elapsed();
         eprintln!("phase=cnf_export factor_ms={:.3}", self.time.factors.as_secs_f64() * 1e3);
-        let start = Instant::now();
-        let mut cnf = Vec::new();
-        self.eng.bdd.dimacs(&roots, self.next, &mut cnf).expect("DIMACS must be written");
-        self.time.cnf += start.elapsed();
-        eprintln!("phase=sat_startup cnf_ms={:.3}", self.time.cnf.as_secs_f64() * 1e3);
-        let model = sat::solve(cnf, self.next, &mut self.time);
-        eprintln!("sat_wall_ms={:.3}", self.time.sat_wall.as_secs_f64() * 1e3);
-        model
+        sat::solve(&self.eng.bdd, &roots, self.next, &mut self.time)
     }
 
     fn probe<T>(&mut self, facts: Option<&[&Candidate]>, mut ask: impl FnMut(&mut Self, Node) -> Option<T>) -> Option<T> {
