@@ -8,6 +8,8 @@ Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss|legacy]
   sender's direct route.
   clique m / grid n: bidirectional imports between the first routers of adjacent
   gadgets, in a complete graph of m gadgets or an n-by-n square grid.
+  mixed n: a clique of five gadgets with n acyclic routers feeding the
+  last gadget. Size zero gives the original clique.
   diamond n: n serial two-arm diamonds with fixed-length routes and no odd gadget.
   attrs n / attrs-constant n: one DISAGREE gadget with n attribute bits, with
   symbolic or constant origins and the same rewrites. Use n >= 2.
@@ -114,7 +116,7 @@ def emit(lines):
 
 kind, size, odd, out = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
 miss = sys.argv[5:] == ["joint-miss"]
-assert size > 0 and sys.argv[5:] in ([], ["joint-miss"], ["legacy"])
+assert (size > 0 or kind == "mixed" and size == 0) and sys.argv[5:] in ([], ["joint-miss"], ["legacy"])
 if kind in ("diamond", "attrs", "attrs-constant", "exclusive", "exclusive-shared"):
     assert not odd, f"{kind} has no odd gadget"
     if kind == "diamond":
@@ -128,6 +130,9 @@ if kind in ("diamond", "attrs", "attrs-constant", "exclusive", "exclusive-shared
     sys.exit()
 
 m = size * size if kind == "grid" else size
+if kind == "mixed":
+    assert not odd
+    m = 5
 rings = [size] if kind == "ring" else [2] * m
 if odd:
     rings.append(3)
@@ -140,13 +145,20 @@ for r in rings:
 if kind == "chain":
     for g in range(size - 1):
         edges.append((first[g], first[g + 1], "1>0"))
-if kind in ("clique", "grid"):
-    pairs = (itertools.combinations(range(m), 2) if kind == "clique" else
+if kind in ("clique", "mixed", "grid"):
+    pairs = (itertools.combinations(range(m), 2) if kind != "grid" else
              ((a, b) for a in range(m) for b in (a + 1, a + size)
               if (b == a + 1 and b // size == a // size) or (b == a + size and b < m)))
     for a, b in pairs:
         edges.extend([(first[a], first[b], "1>0"), (first[b], first[a], "1>0")])
-lines = [f"sym bits {len(edges)} attrs 0 top 2", "origin " + " ".join(["1"] * n)]
+origins = ["1"] * n
+if kind == "mixed" and size:
+    # A live path carries the source's rank 0 past each local rank 1.
+    # The last gadget can hold its direct route only if this path breaks.
+    origins.extend(["0"] + ["1"] * (size - 1))
+    edges.extend((v, v + 1, "0>0") for v in range(n, n + size - 1))
+    edges.append((n + size - 1, first[-1], "0>0"))
+lines = [f"sym bits {len(edges)} attrs 0 top 2", "origin " + " ".join(origins)]
 if kind == "chain":
     # Each link sits in the variable order between the ring bits of the gadgets it joins.
     seq = [b for g, r in enumerate(rings) for b in [*range(first[g], first[g] + r)] + ([n + g] if g < size - 1 else [])]
