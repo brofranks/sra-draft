@@ -507,12 +507,12 @@ impl Spec {
                 c.iter().for_each(|&a| comp[a] = k);
             }
             for (k, c) in comps.iter().enumerate() {
-                let mut score = vec![0; n];
+                let mut score = HashMap::new();
                 let owner = |a: usize| base.partition_point(|&b| b <= a / 2) - 1;
                 for &a in c.iter().filter(|&&a| a % 2 == 0) {
-                    score[owner(a)] += arcs[a].iter().filter(|&&b| alive[b] && comp[b] == k).count();
+                    *score.entry(owner(a)).or_insert(0) += arcs[a].iter().filter(|&&b| alive[b] && comp[b] == k).count();
                 }
-                let w = (0..n).max_by_key(|&v| (score[v], std::cmp::Reverse(v))).unwrap();
+                let (w, _) = score.into_iter().max_by_key(|&(v, count)| (count, std::cmp::Reverse(v))).unwrap();
                 for &a in c.iter().filter(|&&a| a % 2 == 0 && owner(a) == w) {
                     alive[a] = false;
                     cut[w].push(ranks[w].get(a / 2 - base[w]).copied().unwrap_or(top));
