@@ -49,7 +49,7 @@ use crate::sym::Engine;
 
 /// The number of assumption and priority bits beyond which a spec is refused: quantifying one
 /// bit of a block joins the agreements that read it into one function of all their bits.
-pub const CUT: usize = 32;
+pub const CUT: usize = 64;
 
 /// Cumulative time spent by the exact questions in a group.
 #[derive(Debug, Default)]
