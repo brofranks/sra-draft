@@ -45,8 +45,7 @@ pub struct Engine<'a> {
     /// Per router, the ranks its candidates can offer, `top` included, in order. It selects no
     /// other rank.
     pub ranks: Vec<Vec<usize>>,
-    /// The ranks of [`Spec::cut`], computed once since the exact questions and every query's
-    /// answer read them. The spec is [increasing](Spec::increasing) when all are empty.
+    /// All candidate ranks, including no route, read as assumptions by exact questions.
     pub cut: Vec<Vec<usize>>,
 }
 
@@ -110,7 +109,8 @@ impl<'a> Engine<'a> {
             shared[v] = all.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
             shared[v].dedup();
         }
-        Engine { spec, bdd, attrs, preds, cases, guards: HashMap::new(), origin: vec![None; spec.origin.len()], shared, ranks, cut: spec.cut() }
+        let cut = ranks.clone();
+        Engine { spec, bdd, attrs, preds, cases, guards: HashMap::new(), origin: vec![None; spec.origin.len()], shared, ranks, cut }
     }
 
     /// The attribute bits of router `v`'s origin route: every bit clear except the injected
