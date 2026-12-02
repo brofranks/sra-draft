@@ -525,10 +525,11 @@ impl<'a> Goals<'a> {
     /// Panics when no such stable state exists, as for an answer of a `no` query, and as
     /// [`Goals::consistent`] does.
     pub fn valuation(&mut self, q: &Query, facts: Option<&[&Candidate]>, path: &[Lit]) -> Vec<Lit> {
+        let set: std::collections::HashSet<_> = path.iter().filter_map(|&(l, b)| b.then_some(l)).collect();
         let lits: Vec<Lit> = (0..self.eng.spec.bits)
             .map(|i| {
                 let l = self.eng.level(i);
-                (l, path.contains(&(l, true)))
+                (l, set.contains(&l))
             })
             .collect();
         let cube = self.eng.bdd.cube(&lits);
@@ -547,16 +548,11 @@ impl<'a> Goals<'a> {
         }
         // Each factor is read at the one environment of `point`, so that the paths
         // chosen below hold only assumption and priority bits.
-        let lits: Vec<Lit> = self.eng.bdd.support(point).into_iter().map(|l| (l, true)).collect();
-        let env = self.eng.bdd.cube(&lits);
         let mut out = path.to_vec();
         for factors in groups {
             let factors = factors
                 .into_iter()
-                .map(|f| {
-                    let at = self.eng.bdd.and(f, point);
-                    self.eng.bdd.exists(at, env)
-                })
+                .map(|f| self.eng.bdd.prefix(f, self.first, |l| set.contains(&l)))
                 .collect();
             let (hit, trail) = self.eliminate(factors, &[]);
             assert!(hit != FALSE, "a stable state satisfies the query");
@@ -565,13 +561,13 @@ impl<'a> Goals<'a> {
             // since a later one holds there and reads it with its bit quantified. The
             // whole path is taken, because a bit can drop out of the factors when another
             // is quantified, and then no step of its own chooses it.
+            let mut w = Vec::new();
             for g in trail.into_iter().rev() {
                 let h = self.eng.bdd.and(g, chosen);
-                let w = self.eng.bdd.witness(h).expect("the paths chosen leave a stable state");
-                let cube = self.eng.bdd.cube(&w);
-                chosen = self.eng.bdd.and(chosen, cube);
-                out.extend(w);
+                w = self.eng.bdd.witness(h).expect("the paths chosen leave a stable state");
+                chosen = self.eng.bdd.cube(&w);
             }
+            out.extend(w);
         }
         out
     }
