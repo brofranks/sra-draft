@@ -360,6 +360,15 @@ impl Bdd {
         f == TRUE
     }
 
+    /// The cofactor after fixing all levels below `end`.
+    pub fn prefix(&self, mut f: Node, end: u32, value: impl Fn(u32) -> bool) -> Node {
+        while self.var_of(f) < end {
+            let (v, lo, hi) = self.nodes[f as usize];
+            f = if value(v) { hi } else { lo };
+        }
+        f
+    }
+
     /// The fraction of all assignments that satisfy `f`.
     pub fn density(&self, f: Node) -> f64 {
         fn go(bdd: &Bdd, f: Node, memo: &mut HashMap<Node, f64>) -> f64 {

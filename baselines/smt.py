@@ -14,21 +14,26 @@ selection must equal one best offer in rank and, below top, in attributes.
 
 A query is a disjunction (`|`) of conjunctions (`&`) of atoms, each `[!]v r.. [: a..]`: router `v`
 selects one of the ranks with the attribute literals, or with `!` does not. It asks whether some
-admitted environment has a stable state satisfying it, or with `no` after the name, a stable state
-satisfying it in no admitted environment. A `no` query enumerates the admitted environments with
+admitted environment has a stable state satisfying it, or with `no` after the name, some admitted
+environment has no stable state satisfying it. A `no` query enumerates the admitted environments with
 a second solver and checks each under assumptions, so it suits small specs and budgets; `no` with
 an empty formula asks for an environment without a stable state.
 
-Usage: smt.py <spec> [query|all] [budget]
+Usage: smt.py <spec> [query|all] [budget] [--forall]
 `query` indexes the spec's named `query` lines (default 0); `all` answers every named query in one
 incremental solver with push/pop. A spec with `rel`/`row` lines (written by `pilot` with `DUMP`)
 carries its own single query and budget.
+
+With --forall, a no query binds all state variables in one quantified check. A
+satisfying environment is printed in bit-index order. The concrete checker tries
+every rank and attribute assignment when there are at most 4096 such states.
 
 Each check stops after `TIMEOUT_MS`; an answer the solver leaves unknown prints as `?` and
 counts in `unknown=`. Every satisfying model is checked by `stable` and `admitted`, written
 from the spec text with first-match edge cases, before it counts.
 """
 
+from itertools import product
 import sys
 import time
 
@@ -195,7 +200,6 @@ def encode(spec, budget):
         adm.append(z3.Or([z3.And([bit[i] if b else z3.Not(bit[i]) for i, b in t]) for t in spec["assume"]]))
     if budget is not None and spec["fail"]:
         adm.append(z3.AtMost(*[z3.Not(bit[i]) for i in spec["fail"]], budget))
-    s.add(adm)
     return s, bit, sel, att, adm
 
 
@@ -260,13 +264,37 @@ def admitted(spec, env, budget):
     return ok and (budget is None or sum(not env[i] for i in spec["fail"]) <= budget)
 
 
+def check_absence(spec, env, terms):
+    """Checks every concrete state at this environment when the state space fits."""
+    n, width = len(spec["origin"]), spec["attrs"]
+    if width * n > 12:
+        return "skipped"
+    choices = (spec["top"] + 1) << width
+    count = 1
+    for _ in range(n):
+        count *= choices
+        if count > 4096:
+            return "skipped"
+    mask = (1 << width) - 1
+    for state in product(range(choices), repeat=n):
+        rank, attr = [x >> width for x in state], [x & mask for x in state]
+        assert not (holds(spec, rank, attr, terms) and stable(spec, env, rank, attr)), "counterexample has a satisfying stable state"
+    return "checked"
+
+
 def main():
-    path = sys.argv[1]
-    which = sys.argv[2] if len(sys.argv) > 2 else "0"
+    args = sys.argv[1:]
+    forall = args[-1:] == ["--forall"]
+    if forall:
+        args.pop()
+    path = args[0]
+    which = args[1] if len(args) > 1 else "0"
     spec = parse(open(path).read())
-    budget = int(sys.argv[3]) if len(sys.argv) > 3 else spec["budget"]
+    budget = int(args[2]) if len(args) > 2 else spec["budget"]
     start = time.perf_counter()
     s, bit, sel, att, adm = encode(spec, budget)
+    stability = z3.And(*s.assertions()) if forall else None
+    s.add(adm)
     built = time.perf_counter() - start
 
     def certify(m, what, terms):
@@ -284,6 +312,21 @@ def main():
         goals = [(name, no, terms, formula(spec, sel, att, terms)) for name, no, terms in named]
     answers, envs = [], 0
     for name, no, terms, goal in goals:
+        if no and forall:
+            solver = z3.Solver()
+            solver.set("timeout", TIMEOUT_MS)
+            solver.add(adm)
+            absent = z3.Not(z3.And(stability, goal))
+            solver.add(z3.ForAll(sel + att, absent) if sel else absent)
+            r = solver.check()
+            if r == z3.sat:
+                model = solver.model()
+                env = [z3.is_true(model.eval(b, model_completion=True)) for b in bit]
+                assert admitted(spec, env, budget), "counterexample environment is not admitted"
+                checked = check_absence(spec, env, terms)
+                print(f"query={name} witness_env={''.join(str(int(b)) for b in env)} state_check={checked}")
+            answers.append("1" if r == z3.sat else "0" if r == z3.unsat else "?")
+            continue
         s.push()
         s.add(goal)
         if not no:
@@ -309,12 +352,13 @@ def main():
             answers.append("?" if found == "0" and left == z3.unknown else found)
         s.pop()
     total = time.perf_counter() - start
+    engine = "smt-forall" if forall else "smt"
     if len(goals) == 1:
         sat = {"1": "true", "0": "false", "?": "unknown"}[answers[0]]
-        print(f"file={path} query={goals[0][0]} engine=smt sat={sat} envs={envs} "
+        print(f"file={path} query={goals[0][0]} engine={engine} sat={sat} envs={envs} "
               f"build_ms={built * 1e3:.1f} total_ms={total * 1e3:.1f}")
     else:
-        print(f"file={path} engine=smt-all queries={len(goals)} sat={answers.count('1')} "
+        print(f"file={path} engine={engine}-all queries={len(goals)} sat={answers.count('1')} "
               f"unknown={answers.count('?')} envs={envs} total_ms={total * 1e3:.1f} answers={''.join(answers)}")
 
 
