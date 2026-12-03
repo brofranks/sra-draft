@@ -1,9 +1,12 @@
 //! Demand-driven rank equations over a shared environment and one routing state.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Mixed, Node, TRUE};
 use crate::expr::{Expr, Store};
+use crate::goal::Times;
+use crate::sat::Cnf;
 use crate::spec::{Atom, Lit, Query, Spec};
 
 #[derive(Default)]
@@ -52,6 +55,7 @@ struct Memo {
 /// The equations and their environment BDDs within a fixed probe or the full domain.
 pub struct Goals<'a> {
     pub spec: &'a Spec,
+    pub time: Times,
     inputs: Rc<Inputs>,
     pub bdd: Bdd,
     pub live: Node,
@@ -71,8 +75,9 @@ impl<'a> Goals<'a> {
     }
 
     fn region(spec: &'a Spec, budget: Option<u32>, inputs: Rc<Inputs>, fixed: Vec<Option<bool>>) -> Self {
+        let start = Instant::now();
         let memo = inputs.ranks.iter().map(|rs| vec![Memo::default(); rs.len()]).collect();
-        let mut g = Self { spec, inputs, budget, fixed, memo, bdd: Bdd::default(), live: TRUE,
+        let mut g = Self { time: Times::default(), spec, inputs, budget, fixed, memo, bdd: Bdd::default(), live: TRUE,
             store: Store::default(), preds: Vec::new(), guards: Mixed::default(), closed: false };
         let point: Vec<_> = g.fixed.iter().enumerate().filter_map(|(i, &v)| Some((spec.order[i], v?))).collect();
         g.live = g.bdd.cube(&point);
@@ -86,6 +91,7 @@ impl<'a> Goals<'a> {
             g.live = g.bdd.and(g.live, allowed);
         }
         g.preds = spec.preds.iter().map(|p| g.dnf(p)).collect();
+        g.time.setup = start.elapsed();
         g
     }
 
@@ -232,5 +238,90 @@ impl<'a> Goals<'a> {
             self.closed = true;
         }
         self.store.resolve(&mut self.bdd, query)
+    }
+}
+
+pub type Witness = (Vec<bool>, Vec<(usize, Vec<bool>)>);
+
+impl Goals<'_> {
+    fn build(&mut self, query: Expr) -> Cnf {
+        let start = Instant::now();
+        let mut cnf = Cnf::new(self.spec.bits);
+        for root in [Expr::Env(self.live), query] {
+            let x = cnf.lit(&self.store, &mut self.bdd, root);
+            cnf.assert(x);
+        }
+        // Every rank's value is defined, including ranks invisible to the query.
+        // Following a wire emits its equation even if it only refers to itself.
+        for m in self.memo.iter().flatten() {
+            let e = m.selection.expect("every rank must be defined");
+            if let Expr::Wire(_) = self.store.resolve(&mut self.bdd, e) {
+                cnf.lit(&self.store, &mut self.bdd, e);
+            }
+        }
+        self.time.cnf += start.elapsed();
+        cnf
+    }
+
+    fn decode(&mut self, levels: &[bool], cnf: Option<&Cnf>) -> Witness {
+        let start = Instant::now();
+        let env = self.spec.order.iter().map(|&l| levels[l as usize + 1]).collect();
+        let mut values: Mixed<Node, bool> = [(FALSE, false), (TRUE, true)].into_iter().collect();
+        let mut path = Vec::new();
+        let state = self.memo.iter().zip(&self.inputs.ranks).map(|(memo, ranks)| {
+            let mut selected = None;
+            for (m, r) in memo.iter().zip(ranks) {
+                let e = m.selection.expect("every rank must be defined");
+                let yes = match self.store.resolve(&mut self.bdd, e) {
+                    Expr::Wire(x) => cnf.expect("a retained wire needs a model").value(x, levels),
+                    Expr::Env(mut f) => {
+                        while let Some((l, lo, hi)) = self.bdd.decision(f) {
+                            if values.contains_key(&f) { break; }
+                            path.push(f);
+                            f = if levels[l as usize + 1] { hi } else { lo };
+                        }
+                        let b = values[&f];
+                        for node in path.drain(..) { values.insert(node, b); }
+                        b
+                    }
+                };
+                if yes {
+                    assert!(selected.replace(r.rank).is_none(), "the model selects two ranks");
+                }
+            }
+            (selected.expect("the model must select a rank"), Vec::new())
+        }).collect();
+        self.time.witness += start.elapsed();
+        (env, state)
+    }
+
+    fn query(&mut self, q: &Query) -> Expr {
+        let start = Instant::now();
+        let f = self.formula(q);
+        self.time.factors += start.elapsed();
+        f
+    }
+
+    /// Finds one positive witness; a negative probe requires absence at an admitted point.
+    pub fn decide(&mut self, q: &Query, scope: &str) -> Option<Witness> {
+        if self.live == FALSE { return None; }
+        let f = self.query(q);
+        let model = if self.store.reserved == self.store.determined && let Expr::Env(hit) = f {
+            let region = self.bdd.and(self.live, hit);
+            self.bdd.witness(region).map(|path| {
+                let mut levels = vec![false; self.spec.bits as usize + 1];
+                for (i, b) in path { levels[i as usize + 1] = b; }
+                self.decode(&levels, None)
+            })
+        } else {
+            let cnf = self.build(f);
+            cnf.solve(&self.store, &q.name, scope, &mut self.time)
+                .map(|levels| self.decode(&levels, Some(&cnf)))
+        };
+        if q.no {
+            assert!(self.fixed.iter().all(Option::is_some), "an absence probe needs a complete environment");
+            return model.is_none().then(|| (self.environment(self.live).expect("the probe is admitted"), Vec::new()));
+        }
+        model
     }
 }
