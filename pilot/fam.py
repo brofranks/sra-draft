@@ -17,6 +17,8 @@ Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss|legacy]
   symbolic or constant origins and the same rewrites. Use n >= 2.
   exclusive n / exclusive-shared n: a selector enables one of n DISAGREE
   gadgets. Shared gadgets overlap along a path of n+1 routers.
+  exclusive-shared n 0 OUT joint-miss J enables J consecutive pairs. Valid
+  selectors start a sliding window, clamped at the last complete window.
   joint-miss adds a known-unsatisfiable joint some query for the exact solver.
   legacy emits numeric cubes and dense rank tables for an unbudgeted run on
   at most 64 environment bits. The only query is the first atom of joint.
@@ -99,18 +101,25 @@ def attributes(width, constant, miss):
     return lines
 
 
-def exclusive(size, shared, miss):
-    """Enables both directions of at most one gadget, with two shared failure bits."""
+def exclusive(size, shared, miss, window=1):
+    """Enables a window of neighboring gadgets, with two shared failure bits."""
+    assert 1 <= window <= size
     bits = (size - 1).bit_length()
     n = size + 1 if shared else 2 * size
     lines = [f"sym bits {bits + 2} attrs 0 top 2", "origin " + " ".join(["1"] * n),
              f"fail {bits} {bits + 1}"]
-    for i in range(size):
+    codes = [[] for _ in range(size)]
+    for selector in range(size):
+        start = min(selector, size - window)
+        code = " ".join(f"{'' if selector >> j & 1 else '!'}e{j}" for j in range(bits))
+        for i in range(start, start + window):
+            codes[i].append(code)
+    for i, active in enumerate(codes):
         a = i if shared else 2 * i
         b = a + 1
-        code = " ".join(f"{'' if i >> j & 1 else '!'}e{j}" for j in range(bits))
-        lines += [f"edge {b} {a} 1", f"case e{bits} {code} : 1>0",
-                  f"edge {a} {b} 1", f"case e{bits + 1} {code} : 1>0"]
+        for src, dst, link in ((b, a, bits), (a, b, bits + 1)):
+            guard = " | ".join(f"e{link} {code}" for code in active)
+            lines += [f"edge {src} {dst} 1", f"case {guard} : 1>0"]
     lines += ["query joint 0 0 & 1 1", "query stuck no"]
     if miss:
         lines.append("query joint_miss 0 0 & 1 0")
@@ -158,6 +167,10 @@ if kind == "support":
     if sys.argv[3] not in ("0", "1") or len(sys.argv) != 7:
         raise ValueError("usage: fam.py support L SPLICE OUT K independent|shared")
     emit(support(size, int(sys.argv[5]), sys.argv[6], odd))
+    sys.exit()
+if kind == "exclusive-shared" and sys.argv[5:6] == ["joint-miss"] and len(sys.argv) == 7:
+    assert not odd
+    emit(exclusive(size, True, True, int(sys.argv[6])))
     sys.exit()
 miss = sys.argv[5:] == ["joint-miss"]
 assert (size > 0 or kind == "mixed" and size == 0) and sys.argv[5:] in ([], ["joint-miss"], ["legacy"])

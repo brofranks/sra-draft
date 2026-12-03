@@ -1,6 +1,7 @@
 """Independent answers for the synthetic routing families.
 
 Usage: families.py <family> <size> <odd 0|1> <budget|none> [joint-miss|sweep|best]
+With exclusive-shared N 0 B window J, print the exact six named projections.
 Answers follow the generator's query order. The coupled reference enumerates link
 failures and first-router ranks. The second-router rank is determined by those.
 Full coupled references cover cliques of size 2 and 3 and a grid of side 2.
@@ -87,6 +88,33 @@ def attributes(width, constant, budget):
 
 
 kind, size, odd, budget = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
+if kind == "exclusive-shared" and sys.argv[5:6] == ["window"]:
+    from exhaust import fingerprint
+
+    j = int(sys.argv[6])
+    assert 1 <= j <= size and not odd
+    bits = (size - 1).bit_length()
+    admitted, joint = set(), set()
+    for selector in range(1 << bits):
+        for left, right in product((0, 1), repeat=2):
+            if budget != "none" and 2 - left - right > int(budget):
+                continue
+            mask = selector | left << bits | right << (bits + 1)
+            admitted.add(mask)
+            # Router 0 imports only its neighbor's direct route. With both
+            # directions live choose an alternating state with router 1 direct.
+            # With only leftward imports the rightmost router is direct, so
+            # router 1 is direct exactly when the path has odd length.
+            starts_at_zero = selector < size and (selector == 0 or size == j)
+            if starts_at_zero and left and (right or j % 2):
+                joint.add(mask)
+    # Every directed path has a stable state, as does its bidirectional form.
+    # Neighbor 1 cannot be indirect in any state that feeds router 0.
+    for name, rows in (("joint", joint), ("no_joint", admitted - joint),
+                       ("joint_miss", set()), ("no_joint_miss", admitted),
+                       ("stable", admitted), ("stuck", set())):
+        print(f"query={name} count={len(rows)} hash={fingerprint(rows, range(bits + 2))}")
+    sys.exit()
 if sys.argv[5:] == ["best"]:
     assert kind in ("chain", "apart", "clique", "exclusive") and size > 0 and not odd and budget == "none"
     # In the all-up environment, choose rank 0 on every first router and its
