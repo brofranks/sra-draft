@@ -42,6 +42,11 @@ impl Bdd {
         self.nodes.len()
     }
 
+    /// The variable level and both children of a decision node.
+    pub fn decision(&self, f: Node) -> Option<(u32, Node, Node)> {
+        (f > TRUE).then(|| self.nodes[f as usize])
+    }
+
     fn var_of(&self, f: Node) -> u32 {
         self.nodes[f as usize].0
     }
