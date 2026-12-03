@@ -728,3 +728,15 @@ fn layers_over_a_diamond() {
         }
     }
 }
+
+/// A failure bit can also choose a predicate value. Both uses must see the same bit.
+#[test]
+fn coupled_predicate_in_decisions() {
+    let (spec, queries) = Spec::parse("sym bits 1 attrs 0 top 1\norigin 0 1\npred e0\nedge 0 1 1\ncase p0 : 0>0\nquery route 1 0\nquery missing no 1 0\n");
+    let open = hybrid_search::solve::solve(&spec, &queries, None, 1);
+    assert_eq!(open.answers, [Some(true), Some(true)]);
+    assert_eq!(open.witness[0].as_ref().unwrap().0, [true]);
+    assert_eq!(open.witness[1].as_ref().unwrap().0, [false]);
+    let up = hybrid_search::solve::solve(&spec, &queries, Some(0), 1);
+    assert_eq!(up.answers, [Some(true), None]);
+}

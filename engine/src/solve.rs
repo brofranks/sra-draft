@@ -100,7 +100,9 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
         })
         .collect();
     lap("refute", &mut ms);
-    let (sigs, envs) = classes(spec).into_iter().unzip();
+    // Coupled predicates stay in the equations together with their environment bits.
+    let split = (!spec.preds.is_empty() || !spec.assume.is_empty()) && spec.independent_prefix();
+    let (sigs, envs) = if split { classes(spec).into_iter().unzip() } else { (Vec::new(), Vec::new()) };
     lap("classes", &mut ms);
     let shared = Shared { spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![Some(false); queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
     // A predicate no edge reads changes no answer, so it is left free.
@@ -114,6 +116,9 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
             jobs.len() - 1
         });
         jobs[g].members.push(i);
+    }
+    if !split {
+        jobs.push(Job { fixed: vec![None; spec.preds.len()], members: Vec::new(), open: Vec::new() });
     }
     for job in &mut jobs {
         job.open = (0..queries.len()).filter(|&i| shared.open(i, job)).collect();
@@ -170,32 +175,40 @@ fn counted(letters: &str) -> String {
 }
 
 impl Shared<'_> {
+    fn admits(&self, job: &Job, f: &Candidate) -> bool {
+        job.members.is_empty() || job.members.iter().any(|&m|
+            f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))
+    }
+
     /// Whether query `i` may hold in `job`: some candidate fact is realizable among its members.
     fn open(&self, i: usize, job: &Job) -> bool {
-        self.facts[i].as_ref().is_none_or(|fs| fs.iter().any(|f| job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))))
+        self.facts[i].as_ref().is_none_or(|fs| fs.iter().any(|f| self.admits(job, f)))
     }
 
     /// Asks queries `ask` in `job`, recording witnesses, with the store's peak and the
     /// group's timings, or `None` when an equal group was taken.
     fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, Times)> {
         let spec = self.spec;
-        let special = spec.specialize(&job.fixed);
-        // Groups with equal specialized edges have equal answers.
-        if !self.taken.lock().unwrap().insert(special.edges.clone()) {
-            return None;
-        }
+        let specialized;
+        let special = if job.members.is_empty() { spec } else {
+            specialized = spec.specialize(&job.fixed);
+            // Groups with equal specialized edges have equal answers.
+            if !self.taken.lock().unwrap().insert(specialized.edges.clone()) { return None; }
+            &specialized
+        };
         // With this group's predicates fixed, cases they guard may become sure deliveries.
         // The check runs only for queries small regions leave without a witness.
         let back = std::cell::OnceCell::new();
         let refuted = |i: usize| {
             let Some(q) = self.queries[i].atom() else { return false };
-            let r = back.get_or_init(|| self.back.refit(&special, &job.fixed, &assumed(spec, self.budget))).refutes(q);
+            let r = back.get_or_init(|| self.back.refit(special, &job.fixed, &assumed(spec, self.budget))).refutes(q);
             if r {
                 self.how.lock().unwrap()[i].push('B');
             }
             r
         };
-        let mut full = Goals::new(&special, self.budget);
+        let mut full = Goals::new(special, self.budget);
+        if full.live == crate::bdd::FALSE { return Some((full.bdd.peak, full.time)); }
         let mut shared = HashMap::new();
         let mut spent = 0;
         let mut peak = 0;
@@ -204,9 +217,16 @@ impl Shared<'_> {
         for &i in ask {
             if self.hits.lock().unwrap()[i] == Some(true) { continue; }
             let q = &self.queries[i];
-            let fact = self.facts[i].as_ref().and_then(|fs| fs.iter().find(|f|
-                job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))));
-            let around = fact.map_or(&[][..], |f| f.env.as_slice());
+            let facts = self.facts[i].as_ref().map(|fs|
+                fs.iter().filter(|f| self.admits(job, f)).collect::<Vec<_>>());
+            let around = facts.as_ref().and_then(|fs| fs.first()).map_or(&[][..], |f| f.env.as_slice());
+            let bounded;
+            let q = if let (Some(fs), Some(a)) = (&facts, q.atom()) {
+                let mut a = a.clone();
+                a.bad.retain(|x| fs.iter().any(|f| f.x == *x));
+                bounded = Query::one(q.name.clone(), a);
+                &bounded
+            } else { q };
             let mut model = None;
             let own = !around.is_empty() && spent <= ranks;
             for k in 0..if own { 4 } else { 2 } {
@@ -230,7 +250,9 @@ impl Shared<'_> {
             let hit = model.is_some();
             if let Some((mut env, state)) = model {
                 // Restore the independent prefix bits from a member of this class.
-                for &(bit, b) in &self.envs[job.members[0]] { env[bit as usize] = b; }
+                if let Some(&m) = job.members.first() {
+                    for &(bit, b) in &self.envs[m] { env[bit as usize] = b; }
+                }
                 self.witness.lock().unwrap()[i].get_or_insert((env, state));
                 self.hits.lock().unwrap()[i] = Some(true);
             } else if q.no {

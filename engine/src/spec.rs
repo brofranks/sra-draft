@@ -525,6 +525,16 @@ impl Spec {
         cut
     }
 
+    /// Whether a prefix-class witness can be overlaid on an independent network environment.
+    pub fn independent_prefix(&self) -> bool {
+        let inner: std::collections::HashSet<_> = self.preds.iter().chain([&self.assume])
+            .flatten().flatten().map(|l| l.0).collect();
+        let guards = self.edges.iter().flat_map(|e| &e.cases).flat_map(|c| &c.guard)
+            .flat_map(|t| &t.env).map(|l| l.0);
+        guards.chain(self.inject.iter().flatten().map(|p| p.1)).chain(self.fail.iter().copied())
+            .all(|i| !inner.contains(&i))
+    }
+
     /// The same network with the predicates given a value in `values` fixed to it, as by
     /// [`Spec::fix`], and `preds` and `assume` emptied. In every environment whose predicates
     /// take `values` (one realizable signature, see [`classes`]), both specs have the same
@@ -541,10 +551,7 @@ impl Spec {
     /// also reads: those bits would then couple the predicates to the rest of the network,
     /// which realizability over predicate values alone does not express.
     pub fn specialize(&self, values: &[Option<bool>]) -> Spec {
-        let inner: std::collections::HashSet<u32> = self.preds.iter().chain(std::iter::once(&self.assume)).flatten().flatten().map(|l| l.0).collect();
-        let outer = self.edges.iter().flat_map(|e| &e.cases).flat_map(|c| &c.guard).flat_map(|t| &t.env).map(|l| l.0);
-        let outer: Vec<u32> = outer.chain(self.inject.iter().flatten().map(|p| p.1)).chain(self.fail.iter().copied()).collect();
-        assert!(outer.iter().all(|i| !inner.contains(i)), "a predicate reads an environment bit that the network also reads");
+        assert!(self.independent_prefix(), "a predicate reads an environment bit that the network also reads");
         let mut spec = self.fix(values);
         assert!(spec.edges.iter().flat_map(|e| &e.cases).flat_map(|c| &c.guard).all(|t| t.pred.is_empty()), "an edge reads a predicate without a value");
         spec.preds.clear();
