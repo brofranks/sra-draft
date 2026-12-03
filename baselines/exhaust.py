@@ -12,7 +12,10 @@ from math import comb
 from pathlib import Path
 import sys
 
-from concrete import admitted, holds, parse, stable
+if __package__:
+    from .concrete import admitted, holds, parse, stable
+else:
+    from concrete import admitted, holds, parse, stable
 
 
 LIMIT = 1 << 18

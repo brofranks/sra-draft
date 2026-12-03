@@ -39,7 +39,10 @@ import time
 
 import z3
 
-from concrete import admitted, holds, parse, stable
+if __package__:
+    from .concrete import admitted, holds, parse, stable
+else:
+    from concrete import admitted, holds, parse, stable
 
 TIMEOUT_MS = 300_000
 
