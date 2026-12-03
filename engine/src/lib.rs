@@ -2,6 +2,7 @@
 
 pub mod bdd;
 mod expr;
+pub mod retained;
 pub mod goal;
 mod sat;
 pub mod scenario;
