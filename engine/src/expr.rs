@@ -53,7 +53,9 @@ impl Store {
     }
 
     pub fn resolve(&self, bdd: &mut Bdd, e: Expr) -> Expr {
-        if let Expr::Wire(x) = e && let Some(f) = self.known[x.unsigned_abs() as usize - 1] {
+        if let Expr::Wire(x) = e
+            && let Some(f) = self.known[x.unsigned_abs() as usize - 1]
+        {
             return Expr::Env(if x > 0 { f } else { bdd.not(f) });
         }
         e
@@ -77,7 +79,10 @@ impl Store {
         if args.is_empty() {
             return Expr::Env(env);
         }
-        args.sort_unstable_by_key(|x| match x { Expr::Wire(id) => id.unsigned_abs(), _ => unreachable!() });
+        args.sort_unstable_by_key(|x| match x {
+            Expr::Wire(id) => id.unsigned_abs(),
+            _ => unreachable!(),
+        });
         args.dedup();
         if args.windows(2).any(|w| w[0] == w[1].not(bdd)) {
             return Expr::Env(FALSE);
@@ -126,7 +131,9 @@ impl Store {
                     continue;
                 }
                 let f = match &self.defs[i] {
-                    Def::Selection(rhs) => self.resolve(bdd, rhs.expect("a reserved rank must have a definition")),
+                    Def::Selection(rhs) => {
+                        self.resolve(bdd, rhs.expect("a reserved rank must have a definition"))
+                    }
                     Def::And(args) => {
                         let mut value = TRUE;
                         let mut complete = true;
@@ -136,7 +143,9 @@ impl Store {
                                 Expr::Wire(_) => complete = false,
                             }
                         }
-                        if !complete && value != FALSE { continue; }
+                        if !complete && value != FALSE {
+                            continue;
+                        }
                         Expr::Env(value)
                     }
                 };
@@ -158,7 +167,9 @@ impl Store {
                 Def::And(args) => args.as_mut_slice(),
             };
             for e in args {
-                if let Expr::Env(f) = e { visit(f); }
+                if let Expr::Env(f) = e {
+                    visit(f);
+                }
             }
         }
         self.known.iter_mut().flatten().for_each(visit);
@@ -167,7 +178,9 @@ impl Store {
     pub fn reindex(&mut self) {
         self.gates.clear();
         for (i, def) in self.defs.iter().enumerate() {
-            if let Def::And(args) = def { self.gates.insert(args.clone(), i as i32 + 1); }
+            if let Def::And(args) = def {
+                self.gates.insert(args.clone(), i as i32 + 1);
+            }
         }
     }
 }

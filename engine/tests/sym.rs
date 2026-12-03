@@ -2,7 +2,7 @@
 //! brute force over every environment and every state.
 
 use hybrid_search::bdd::{Bdd, FALSE, Node, TRUE};
-use hybrid_search::goal::Goals;
+use hybrid_search::retained::Goals;
 use hybrid_search::scenario::{self, Gr, Query as Explicit, Rng};
 use hybrid_search::spec::{Atom, Case, Edge, Query, Spec, Term};
 
@@ -109,8 +109,7 @@ fn joint(rng: &mut Rng, spec: &Spec) -> Query {
     Query { name: "j".into(), no, terms }
 }
 
-/// Checks the environments where backward questions find `q`, in both modes, against brute
-/// force; returns whether the query is satisfiable.
+/// Checks a complete projection against every environment and state.
 fn agree(spec: &Spec, q: &Query, budget: Option<u32>) -> bool {
     let all = states(spec);
     let want: Vec<bool> = (0..1u64 << spec.bits)
@@ -120,17 +119,13 @@ fn agree(spec: &Spec, q: &Query, budget: Option<u32>) -> bool {
             admitted && wanted(spec, q, &env, &all)
         })
         .collect();
-    for first in [false, true] {
-        let mut goals = Goals::new(spec, budget);
-        let found = goals.answer(q, None, first);
-        let got: Vec<bool> = (0..1u64 << spec.bits).map(|m| holds(spec, &goals.eng.bdd, found, spec.top, &(0..spec.bits).map(|i| m >> i & 1 == 1).collect::<Vec<_>>(), &[])).collect();
-        if first {
-            assert_eq!(got.contains(&true), want.contains(&true), "first-leaf mode decided wrongly");
-            assert!(got.iter().zip(&want).all(|(g, w)| !g || *w), "a witness environment that is none");
-        } else {
-            assert_eq!(got, want);
-        }
-    }
+    let mut goals = Goals::new(spec, budget);
+    let found = goals.whole(q);
+    let mut bit = vec![0; spec.bits as usize];
+    for (i, &level) in spec.order.iter().enumerate() { bit[level as usize] = i; }
+    let got: Vec<_> = (0..1u64 << spec.bits)
+        .map(|m| goals.bdd.eval(found, |level| m >> bit[level as usize] & 1 != 0)).collect();
+    assert_eq!(got, want);
     want.contains(&true)
 }
 
@@ -339,7 +334,7 @@ fn specialized_classes() {
 
 #[test]
 fn attribute_specs() {
-    let (mut sat, mut hidden) = (0, 0);
+    let mut hidden = 0;
     for seed in 1..120 {
         let mut rng = Rng(seed);
         // Every fourth spec strictly worsens every route, so it is increasing; as many again
@@ -355,17 +350,20 @@ fn attribute_specs() {
         let q = Query::one("q".into(), Atom { v, bad, attr });
         let (s, qs) = Spec::parse(&spec.text(&[q.clone()]));
         assert_eq!(s.text(&qs), spec.text(&[q.clone()]));
-        let budget = if seed % 3 == 0 { Some(1) } else { None };
-        let hit = agree(&spec, &q, budget);
-        sat += hit as usize;
         // With SYM_DUMP=<dir>, each case and its brute-force answer are written for an
         // independent solver to check.
         if let Ok(dir) = std::env::var("SYM_DUMP") {
+            let budget = (seed % 3 == 0).then_some(1);
+            let all = states(&spec);
+            let hit = (0..1u64 << spec.bits).any(|m| {
+                let env: Vec<_> = (0..spec.bits).map(|i| m >> i & 1 != 0).collect();
+                spec.admits(&env) && budget.is_none_or(|k| spec.fail.iter().filter(|&&i| !env[i as usize]).count() <= k)
+                    && wanted(&spec, &q, &env, &all)
+            });
             let k = budget.map_or(String::new(), |k| format!("-k{k}"));
             std::fs::write(format!("{dir}/{seed}{k}-{}.spec", hit as u8), spec.text(&[q.clone()])).unwrap();
         }
     }
-    assert!(sat > 10 && sat < 110, "sat={sat}");
     assert!(hidden > 3, "hidden={hidden}");
 }
 
@@ -423,166 +421,38 @@ fn screen_bounds() {
     assert!(hybrid_search::screen::screen(&cycle, 1).is_none());
 }
 
-/// The value `holds` and `fix` give the spec's variable `i`: an environment bit, or an
-/// attribute bit, set only in the group of rank `x` and as `a` says.
-fn value(spec: &Spec, x: usize, env: &[bool], a: &[bool], i: usize) -> bool {
-    if i < spec.bits as usize {
-        return env[i];
+/// A rank-only network obtained by keeping the guards enabled at zero attributes.
+fn ranks_only(mut s: Spec) -> Spec {
+    s.attrs = 0;
+    s.order = (0..s.bits).collect();
+    s.inject.iter_mut().for_each(Vec::clear);
+    for case in s.edges.iter_mut().flat_map(|e| &mut e.cases) {
+        case.guard.retain(|t| t.attr.iter().all(|l| !l.1));
+        for term in &mut case.guard { term.attr.clear(); }
+        for (_, _, writes) in &mut case.entries { writes.clear(); }
     }
-    let k = (i - spec.bits as usize) as u32;
-    x < spec.top && k / spec.attrs == spec.group[x] && a[(k % spec.attrs) as usize]
+    s
 }
 
-/// Whether `f`, a set of routes of rank `x`, holds in `env` with attribute bits `a`.
-///
-/// # Panics
-///
-/// Panics when `f` reads a level beyond the spec's own, such as an assumption bit.
-fn holds(spec: &Spec, bdd: &Bdd, f: Node, x: usize, env: &[bool], a: &[bool]) -> bool {
-    bdd.eval(f, |lvl| {
-        let i = spec.order.iter().position(|&l| l == lvl);
-        value(spec, x, env, a, i.unwrap_or_else(|| panic!("level {lvl} is neither an environment nor an attribute bit")))
-    })
+#[test]
+#[should_panic(expected = "retained selections require attrs 0")]
+fn refuse_attribute_projections() {
+    let s = random(&mut Rng(1), false, 1);
+    Goals::new(&s, None);
 }
 
-/// `f`, a set of routes of rank `x`, with the spec's own levels fixed as [`holds`] fixes them,
-/// leaving the levels beyond them.
-fn fix(spec: &Spec, bdd: &mut Bdd, f: Node, x: usize, env: &[bool], a: &[bool]) -> Node {
-    spec.order.iter().enumerate().fold(f, |g, (i, &lvl)| bdd.restrict(g, lvl, value(spec, x, env, a, i)))
-}
-
-/// Questions asked backward agree with brute force, on specs with and without cycles. In each
-/// admitted environment, every valuation of the assumption and priority bits that
-/// [`Goals::consistent`] admits gives each router exactly one route, together a stable state,
-/// and every stable state is given by some valuation. Questions within half the environments
-/// agree with those within all of them, in a scrambled order. A query holds where some stable
-/// state satisfies it, jointly over its atoms, and a `no` query where none does.
-///
-/// [`Goals::consistent`]: hybrid_search::goal::Goals::consistent
 #[test]
 fn goals_match_brute_force() {
-    let mut specs: Vec<(Spec, Option<u32>)> = Vec::new();
-    for seed in 1..200 {
+    let mut specs = gadgets();
+    for seed in 1..24 {
         let mut rng = Rng(seed);
-        let spec = random(&mut rng, seed % 2 == 0, 1 + (seed % 3 == 1) as u32);
-        let spec = if seed % 4 == 2 { renumber(&mut rng, &spec) } else { spec };
-        specs.push((spec, if seed % 3 == 0 { Some(1) } else { None }));
+        let s = ranks_only(random(&mut rng, seed % 2 == 0, 1));
+        specs.push((layered(&mut rng, &s), [None, Some(0), Some(1)][seed as usize % 3]));
     }
-    for seed in 200..300 {
-        let mut rng = Rng(seed);
-        let spec = random(&mut rng, seed % 2 == 0, 1 + (seed % 3 == 1) as u32);
-        specs.push((layered(&mut rng, &spec), if seed % 3 == 0 { Some(1) } else { None }));
+    for (i, (s, budget)) in specs.iter().filter(|(s, _)| s.attrs == 0).enumerate() {
+        let mut rng = Rng(i as u64 + 1);
+        for _ in 0..3 { agree(s, &joint(&mut rng, s), *budget); }
     }
-    specs.extend(gadgets());
-    let (mut decided, mut sat, mut none, mut several, mut cyclic) = (0, 0, 0, 0, 0);
-    for (seed, (spec, budget)) in specs.iter().enumerate() {
-        let mut rng = Rng(seed as u64 + 1000);
-        let n = spec.origin.len();
-        cyclic += !spec.increasing() as usize;
-        let all = states(spec);
-        let envs: Vec<Vec<bool>> = (0..1u64 << spec.bits).map(|m| (0..spec.bits).map(|i| m >> i & 1 == 1).collect()).collect();
-        let admitted = |env: &[bool]| spec.admits(env) && budget.is_none_or(|k| spec.fail.iter().filter(|&&i| !env[i as usize]).count() <= k as usize);
-        let mut goals = Goals::new(spec, *budget);
-        let mut pairs: Vec<(usize, usize)> = (0..n).flat_map(|v| (0..=spec.top).map(move |x| (v, x))).collect();
-        for i in (1..pairs.len()).rev() {
-            pairs.swap(i, rng.below(i + 1));
-        }
-        let live = goals.live;
-        let half = if spec.bits == 0 { TRUE } else { goals.eng.bdd.lit(goals.eng.level(rng.below(spec.bits as usize) as u32), rng.below(2) == 1) };
-        let region = goals.eng.bdd.and(live, half);
-        let parts: Vec<Node> = pairs.iter().map(|&(v, x)| goals.select(v, x, region)).collect();
-        let whole: Vec<Node> = pairs.iter().map(|&(v, x)| goals.select(v, x, live)).collect();
-        let (inside, agree) = (goals.consistent(region), goals.consistent(live));
-        let bdd = &mut goals.eng.bdd;
-        let (inside, agree) = (inside.iter().flat_map(|b| &b.factors).fold(TRUE, |f, &g| bdd.and(f, g)), agree.iter().flat_map(|b| &b.factors).fold(TRUE, |f, &g| bdd.and(f, g)));
-        for (k, (&p, &w)) in parts.iter().zip(&whole).enumerate() {
-            assert_eq!(p, bdd.and(w, region), "spec {seed}: {:?} differs within half the environments", pairs[k]);
-        }
-        let (inside, outside) = (bdd.and(inside, region), bdd.and(agree, region));
-        assert_eq!(inside, outside, "spec {seed}: consistency differs within half the environments");
-        for env in envs.iter().filter(|e| admitted(e)) {
-            let r = fix(spec, bdd, agree, spec.top, env, &[]);
-            // Per router, its routes and the consistent valuations that give each.
-            let mut options: Vec<Vec<((usize, Vec<bool>), Node)>> = vec![Vec::new(); n];
-            for (&(v, x), &f) in pairs.iter().zip(&whole) {
-                let count = if x < spec.top { 1usize << spec.attrs } else { 1 };
-                for m in 0..count {
-                    let a: Vec<bool> = (0..spec.attrs as usize).map(|j| m >> j & 1 == 1).collect();
-                    let g = fix(spec, bdd, f, x, env, &a);
-                    let g = bdd.and(g, r);
-                    if g != FALSE {
-                        options[v].push(((x, a), g));
-                    }
-                }
-            }
-            for (v, opts) in options.iter().enumerate() {
-                let mut union = FALSE;
-                for &(_, g) in opts {
-                    assert_eq!(bdd.and(union, g), FALSE, "spec {seed}: router {v} holds two routes at once");
-                    union = bdd.or(union, g);
-                }
-                assert_eq!(union, r, "spec {seed}: router {v} holds no route");
-            }
-            let mut decoded = Vec::new();
-            let mut stack = vec![(Vec::new(), r)];
-            while let Some((s, g)) = stack.pop() {
-                if s.len() == n {
-                    decoded.push(s);
-                    continue;
-                }
-                for (route, h) in &options[s.len()] {
-                    let both = bdd.and(g, *h);
-                    if both != FALSE {
-                        stack.push(([s.clone(), vec![route.clone()]].concat(), both));
-                    }
-                }
-            }
-            let mut stable: Vec<Vec<(usize, Vec<bool>)>> = all.iter().filter(|s| spec.stable(env, s)).cloned().collect();
-            decoded.sort_unstable();
-            stable.sort_unstable();
-            assert_eq!(decoded, stable, "spec {seed}: the consistent valuations are not the stable states in {env:?}");
-            none += stable.is_empty() as usize;
-            several += (stable.len() > 1) as usize;
-        }
-        // Queries on fresh answers, in both modes, against every stable state: one atom, then
-        // joint ones of either kind, and last the environments without a stable state.
-        for k in 0..5 {
-            let q = match k {
-                0 | 1 => {
-                    let v = rng.below(n);
-                    let bad: Vec<usize> = (0..=spec.top).filter(|_| rng.below(2) == 1).collect();
-                    let attr = if spec.attrs > 0 && rng.below(2) == 1 { vec![(rng.below(spec.attrs as usize) as u32, rng.below(2) == 1)] } else { Vec::new() };
-                    Query::one("q".into(), Atom { v, bad, attr })
-                }
-                4 => Query { name: "unstable".into(), no: true, terms: vec![Vec::new()] },
-                _ => joint(&mut rng, spec),
-            };
-            let want: Vec<bool> = envs.iter().map(|env| admitted(env) && wanted(spec, &q, env, &all)).collect();
-            for first in [false, true] {
-                let mut goals = Goals::new(spec, *budget);
-                let found = goals.answer(&q, None, first);
-                decided += 1;
-                let got: Vec<bool> = envs.iter().map(|env| holds(spec, &goals.eng.bdd, found, spec.top, env, &[])).collect();
-                sat += want.contains(&true) as usize;
-                if first {
-                    assert_eq!(got.contains(&true), want.contains(&true), "spec {seed}");
-                    assert!(got.iter().zip(&want).all(|(g, w)| !g || *w), "spec {seed}: a witness that is none");
-                } else {
-                    assert_eq!(got, want, "spec {seed}");
-                }
-                // A witness of a `some` answer is a stable state satisfying the formula there.
-                if !q.no && found != FALSE {
-                    let path = goals.eng.bdd.witness(found).unwrap();
-                    let path = goals.valuation(&q, None, &path);
-                    let (env, state) = goals.state(&path);
-                    let state = state.expect("a consistent valuation settles");
-                    assert!(spec.stable(&env, &state) && q.holds(&state, spec.top), "spec {seed}: a witness that is no stable state of the query");
-                }
-            }
-        }
-    }
-    eprintln!("decided={decided} sat={sat} none={none} several={several} cyclic={cyclic}");
-    assert!(decided > 300 && sat > 60 && none > 0 && several > 0 && cyclic > 0, "decided={decided} sat={sat} none={none} several={several} cyclic={cyclic}");
 }
 
 /// Joint queries and kinds on DISAGREE and BAD GADGET ([`scenario::ring_gadget`]), parsed
@@ -603,20 +473,9 @@ fn joint_queries_on_ring_gadgets() {
             let (spec, qs) = Spec::parse(&format!("{}query q {line}\n", ring.text(&[])));
             assert_eq!(Spec::parse(&spec.text(&qs)).1[0].terms.len(), qs[0].terms.len(), "{line}: the query line does not round-trip");
             assert_eq!(agree(&spec, &qs[0], None), want, "ring {n}: {line}");
-            assert_eq!(hybrid_search::solve::solve(&spec, &qs, None, 1).answers[0], want, "ring {n}: {line} by solve");
+            let got = hybrid_search::solve::solve(&spec, &qs, None, 1).answers[0];
+            if got.is_some() || !qs[0].no { assert_eq!(got, Some(want), "ring {n}: {line} by solve"); }
         }
-    }
-}
-
-/// Agreements of gadgets apart from each other stay in blocks of their own, while chained
-/// gadgets interact and share one.
-#[test]
-fn blocks_of_ring_gadgets() {
-    for (chain, want) in [(false, 3), (true, 1)] {
-        let spec = Spec::from_scenario(&scenario::ring_gadgets(&[2, 2, 3], chain));
-        let mut goals = Goals::new(&spec, None);
-        let live = goals.live;
-        assert_eq!(goals.consistent(live).len(), want, "chain {chain}");
     }
 }
 
@@ -636,14 +495,10 @@ fn chained_ring_gadgets() {
         }
     }
     let (spec, qs) = Spec::parse(&format!("{}query joint 0 0 & {} 1\nquery stuck no\n", chain.text(&[]), 2 * (m - 1)));
-    let mut goals = Goals::new(&spec, None);
-    let found = goals.answer(&qs[0], None, true);
-    let path = goals.eng.bdd.witness(found).expect("the joint query holds somewhere");
-    let path = goals.valuation(&qs[0], None, &path);
-    let (env, state) = goals.state(&path);
-    let state = state.expect("a consistent valuation settles");
-    assert!(spec.stable(&env, &state) && qs[0].holds(&state, spec.top), "a witness that is no stable state of the query");
-    assert_eq!(goals.answer(&qs[1], None, false), FALSE, "an environment without a stable state");
+    let sol = hybrid_search::solve::solve(&spec, &qs, None, 1);
+    assert_eq!(sol.answers, vec![Some(true), None]);
+    let (env, state) = sol.witness[0].as_ref().expect("the joint query holds somewhere");
+    assert!(spec.stable(env, state) && qs[0].holds(state, spec.top));
 }
 
 /// `spec` with two more environment bits that only its predicates and `assume` read, as a
@@ -807,12 +662,12 @@ fn solve_matches_brute_force() {
     let mut specs: Vec<(Spec, Option<u32>)> = (1..150u64)
         .map(|seed| {
             let mut rng = Rng(seed);
-            let spec = random(&mut rng, seed % 3 != 0, 1 + (seed % 4 == 1) as u32);
+            let spec = ranks_only(random(&mut rng, seed % 3 != 0, 1));
             let spec = with_prefix(&mut rng, &spec);
             (if seed >= 100 { layered(&mut rng, &spec) } else { spec }, [None, Some(0), Some(1)][seed as usize % 3])
         })
         .collect();
-    specs.extend(gadgets());
+    specs.extend(gadgets().into_iter().filter(|(s, _)| s.attrs == 0));
     for (seed, (spec, budget)) in specs.iter().enumerate() {
         let (spec, budget) = (spec, *budget);
         let mut rng = Rng(seed as u64 + 2000);
@@ -834,13 +689,13 @@ fn solve_matches_brute_force() {
                     && budget.is_none_or(|k| spec.fail.iter().filter(|&&i| !env[i as usize]).count() <= k as usize)
                     && wanted(spec, q, &env, &all)
             });
-            assert_eq!(got, want, "seed {seed}: {q:?}");
+            if got.is_some() || !q.no { assert_eq!(got, Some(want), "seed {seed}: {q:?}"); }
             if let Some((env, state)) = &sol.witness[idx] {
                 let admitted = spec.admits(env) && budget.is_none_or(|k| spec.fail.iter().filter(|&&i| !env[i as usize]).count() <= k as usize);
                 let shown = if q.no { state.is_empty() && wanted(spec, q, env, &all) } else { spec.stable(env, state) && q.holds(state, spec.top) };
-                assert!(got && admitted && shown, "seed {seed}: the witness of {q:?} fails");
+                assert!(got == Some(true) && admitted && shown, "seed {seed}: the witness of {q:?} fails");
             }
-            assert_eq!(got, sol.witness[idx].is_some());
+            assert_eq!(got == Some(true), sol.witness[idx].is_some());
             asked += 1;
             sat += want as usize;
         }

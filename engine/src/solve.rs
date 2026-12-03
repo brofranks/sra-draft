@@ -6,21 +6,21 @@
 //! ([`Spec::specialize`]). A query is asked only in groups some candidate fact admits, groups
 //! open for the most queries first, until one gives it a witness; groups run in parallel, and
 //! groups equal to one already taken are skipped. Groups with cycles or ties are asked the
-//! same way (see [`crate::goal`]).
+//! same way (see [`crate::retained`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::bdd::stack;
-use crate::goal::{Goals, Times};
+use crate::retained::{Goals, Times, Witness};
 use crate::screen::{Backward, Candidate, WIDE, screen};
 use crate::spec::{Edge, Lit, Query, Spec, classes};
 
 /// The answers to a spec's queries and how they were reached.
 #[derive(Debug, Default)]
 pub struct Solution {
-    pub answers: Vec<bool>,
+    pub answers: Vec<Option<bool>>,
     /// Per query, how it was decided: `f` forward screen, `b` backward check on the whole
     /// spec, and per group asked `B` backward check, `s` a small region, `e` or `E` exact
     /// questions (without or with a witness); letters with counts.
@@ -29,15 +29,10 @@ pub struct Solution {
     pub groups: usize,
     pub asked: usize,
     pub peak: usize,
-    /// The most assumption and priority bits a group allocated, and the most one of its
-    /// blocks joined.
-    pub width: (u32, usize),
-    /// The largest cut router and rank counts among groups reached.
-    pub cut: (usize, usize),
     /// Per satisfiable query, one admitted environment where it holds and a stable state there
     /// that satisfies it, for checking against the concrete semantics. A `no` query's state
     /// is empty, since none exists.
-    pub witness: Vec<Option<(Vec<bool>, Vec<(usize, Vec<bool>)>)>>,
+    pub witness: Vec<Option<Witness>>,
     /// Milliseconds per stage, in order: the forward screen, the backward check, refuting
     /// queries with it, the prefix classes, and the groups (including the screenless check
     /// groups refit, built on first use).
@@ -64,8 +59,8 @@ struct Shared<'a> {
     envs: Vec<Vec<Lit>>,
     /// Per query, its candidate facts (`None` when the screen bounds nothing).
     facts: Vec<Option<Vec<Candidate>>>,
-    hits: Mutex<Vec<bool>>,
-    witness: Mutex<Vec<Option<(Vec<bool>, Vec<(usize, Vec<bool>)>)>>>,
+    hits: Mutex<Vec<Option<bool>>>,
+    witness: Mutex<Vec<Option<Witness>>>,
     how: Mutex<Vec<String>>,
     taken: Mutex<HashSet<Vec<Edge>>>,
     /// The backward check of the whole spec, which groups refit.
@@ -75,6 +70,7 @@ struct Shared<'a> {
 /// The answers to `queries` within the admitted environments with at most `budget` failures,
 /// on `threads` workers.
 pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize) -> Solution {
+    assert!(spec.attrs == 0, "retained selections require attrs 0");
     let mut ms = Vec::new();
     let mut clock = std::time::Instant::now();
     let mut lap = |name: &'static str, ms: &mut Vec<(&'static str, f64)>| {
@@ -106,7 +102,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     lap("refute", &mut ms);
     let (sigs, envs) = classes(spec).into_iter().unzip();
     lap("classes", &mut ms);
-    let shared = Shared { spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![false; queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
+    let shared = Shared { spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![Some(false); queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
     // A predicate no edge reads changes no answer, so it is left free.
     let readers = spec.readers();
     let mut index: HashMap<Vec<Option<bool>>, usize> = HashMap::new();
@@ -124,22 +120,19 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     }
     jobs.sort_by_key(|j| std::cmp::Reverse(j.open.len()));
     let (next, asked, peak) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
-    let stats = Mutex::new(((0u32, 0usize), (0usize, 0usize), Times::default()));
+    let stats = Mutex::new(Times::default());
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
-            std::thread::Builder::new().stack_size(stack(spec.order.len())).spawn_scoped(scope, || {
+            std::thread::Builder::new().stack_size(stack(spec.order.len().max(spec.origin.len()))).spawn_scoped(scope, || {
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let ask: Vec<usize> = {
                         let h = shared.hits.lock().unwrap();
-                        job.open.iter().copied().filter(|&i| !h[i]).collect()
+                        job.open.iter().copied().filter(|&i| h[i] != Some(true)).collect()
                     };
-                    if let Some((p, w, c, t)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
+                    if let Some((p, t)) = (!ask.is_empty()).then(|| shared.group(job, &ask)).flatten() {
                         asked.fetch_add(1, Ordering::Relaxed);
                         peak.fetch_max(p, Ordering::Relaxed);
-                        let (width, cut, time) = &mut *stats.lock().unwrap();
-                        *width = (width.0.max(w.0), width.1.max(w.1));
-                        *cut = (cut.0.max(c.0), cut.1.max(c.1));
-                        *time += t;
+                        *stats.lock().unwrap() += t;
                     }
                 }
             }).unwrap();
@@ -147,7 +140,6 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     });
     lap("groups", &mut ms);
     let how = shared.how.into_inner().unwrap().iter().map(|h| counted(h)).collect();
-    let (width, cut, time) = stats.into_inner().unwrap();
     Solution {
         answers: shared.hits.into_inner().unwrap(),
         witness: shared.witness.into_inner().unwrap(),
@@ -156,9 +148,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
         groups: jobs.len(),
         asked: asked.into_inner(),
         peak: peak.into_inner(),
-        width,
-        cut,
-        time,
+        time: stats.into_inner().unwrap(),
     }
 }
 
@@ -186,8 +176,8 @@ impl Shared<'_> {
     }
 
     /// Asks queries `ask` in `job`, recording witnesses, with the store's peak and the
-    /// group's width, cut counts, and timings, or `None` when an equal group was taken.
-    fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, (u32, usize), (usize, usize), Times)> {
+    /// group's timings, or `None` when an equal group was taken.
+    fn group(&self, job: &Job, ask: &[usize]) -> Option<(usize, Times)> {
         let spec = self.spec;
         let special = spec.specialize(&job.fixed);
         // Groups with equal specialized edges have equal answers.
@@ -205,56 +195,51 @@ impl Shared<'_> {
             }
             r
         };
-        eprintln!("phase=setup");
-        let mut goals = Goals::new(&special, self.budget);
-        eprintln!("setup_ms={:.3}", goals.time.setup.as_secs_f64() * 1e3);
+        let mut full = Goals::new(&special, self.budget);
+        let mut shared = HashMap::new();
+        let mut spent = 0;
+        let mut peak = 0;
+        let mut time = Times::default();
+        let ranks = full.rank_count();
         for &i in ask {
-            if self.hits.lock().unwrap()[i] {
-                continue;
-            }
-            // Candidate facts realizable in this group.
-            let refs: Option<Vec<&Candidate>> = self.facts[i].as_ref().map(|fs| fs.iter().filter(|f| job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))).collect());
+            if self.hits.lock().unwrap()[i] == Some(true) { continue; }
             let q = &self.queries[i];
-            let small = if q.no {
-                goals.small(q, refs.as_deref()).map(|a| goals.eng.bdd.witness(a).expect("an answer has an environment"))
-            } else {
-                goals.sat_small(q, refs.as_deref())
-            };
-            if small.is_none() && refuted(i) {
-                continue;
-            }
-            let probed = small.is_some();
-            let model = small.or_else(|| {
-                if q.no {
-                    let a = goals.whole(q, refs.as_deref());
-                    goals.eng.bdd.witness(a)
+            let fact = self.facts[i].as_ref().and_then(|fs| fs.iter().find(|f|
+                job.members.iter().any(|&m| f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))));
+            let around = fact.map_or(&[][..], |f| f.env.as_slice());
+            let mut model = None;
+            let own = !around.is_empty() && spent <= ranks;
+            for k in 0..if own { 4 } else { 2 } {
+                let up = k % 2 != 0;
+                let mut local;
+                let probe = if k < 2 {
+                    shared.entry((up, q.no)).or_insert_with(|| full.probe(&[], up, q.no))
                 } else {
-                    goals.sat_whole(q, refs.as_deref())
-                }
-            });
-            let hit = model.is_some();
-            // A witness is recorded at once, so that no other group asks for it again.
-            if let Some(mut path) = model && self.witness.lock().unwrap()[i].is_none() {
-                let start = std::time::Instant::now();
-                // The specialized spec reads none of the bits its predicates and assume read.
-                // Supply them from the environment of the group's first member.
-                path.extend(self.envs[job.members[0]].iter().map(|&(i, b)| (goals.eng.level(i), b)));
-                eprintln!("phase=state");
-                let (mut env, state) = goals.state(&path);
-                env.truncate(spec.bits as usize);
-                // An answer of a `no` query is environments only, with no state to show.
-                let state = if q.no { Vec::new() } else { state.expect("a consistent valuation settles") };
-                goals.time.witness += start.elapsed();
-                self.witness.lock().unwrap()[i].get_or_insert((env, state));
+                    local = full.probe(around, up, q.no);
+                    &mut local
+                };
+                model = probe.decide(q, if up { "probe_up" } else { "probe_down" });
+                peak = peak.max(probe.bdd.peak);
+                time += std::mem::take(&mut probe.time);
+                if k >= 2 { spent += probe.reserved(); }
+                if model.is_some() { break; }
             }
-            self.hits.lock().unwrap()[i] |= hit;
-            self.how.lock().unwrap()[i].push(if probed { 's' } else if hit { 'E' } else { 'e' });
+            let probed = model.is_some();
+            if !probed && refuted(i) { continue; }
+            if !probed && !q.no { model = full.decide(q, "full"); }
+            let hit = model.is_some();
+            if let Some((mut env, state)) = model {
+                // Restore the independent prefix bits from a member of this class.
+                for &(bit, b) in &self.envs[job.members[0]] { env[bit as usize] = b; }
+                self.witness.lock().unwrap()[i].get_or_insert((env, state));
+                self.hits.lock().unwrap()[i] = Some(true);
+            } else if q.no {
+                let mut hits = self.hits.lock().unwrap();
+                if hits[i] != Some(true) { hits[i] = None; }
+            }
+            self.how.lock().unwrap()[i].push(if probed { 's' } else if q.no { '?' } else if hit { 'E' } else { 'e' });
         }
-        Some((goals.eng.bdd.peak, goals.width(), cut_counts(&goals.eng.cut), goals.time))
+        time += full.time;
+        Some((peak.max(full.bdd.peak), time))
     }
-}
-
-/// The numbers of routers and ranks in a cut.
-pub fn cut_counts(cut: &[Vec<usize>]) -> (usize, usize) {
-    (cut.iter().filter(|r| !r.is_empty()).count(), cut.iter().map(Vec::len).sum())
 }

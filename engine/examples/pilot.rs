@@ -152,15 +152,15 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     let start = Instant::now();
     let (spec, queries) = spec::Spec::parse(&std::fs::read_to_string(path).unwrap());
     let parsed = start.elapsed();
-    let cut_start = Instant::now();
-    let (routers, ranks) = hybrid_search::solve::cut_counts(&spec.cut());
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-    eprintln!("parse_ms={:.3} static_cut_ms={:.3} static_cut_routers={routers} static_cut_ranks={ranks}",
-        ms(parsed), ms(cut_start.elapsed()));
+    eprintln!("parse_ms={:.3}", ms(parsed));
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let sol = hybrid_search::solve::solve(&spec, &queries, budget, threads);
-    let answers: String = sol.answers.iter().map(|&b| if b { '1' } else { '0' }).collect();
+    let answers: String = sol.answers.iter().map(|b| match b { Some(true) => '1', Some(false) => '0', None => '?' }).collect();
+    for (q, a) in queries.iter().zip(&sol.answers) {
+        if a.is_none() { eprintln!("query={} unknown_reason=no_absence_witness_in_small_probes", q.name); }
+    }
     let refuted = sol.how.iter().filter(|h| h.starts_with(['f', 'b'])).count();
     eprintln!("how={}", sol.how.join(","));
     // Every satisfiable answer's witness is checked against the concrete semantics: its
@@ -168,7 +168,7 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     // `no` query's witness is its environment alone.
     let checking = Instant::now();
     let mut ok = 0;
-    for (i, q) in queries.iter().enumerate().filter(|p| sol.answers[p.0]) {
+    for (i, q) in queries.iter().enumerate().filter(|p| sol.answers[p.0] == Some(true)) {
         let (env, state) = sol.witness[i].as_ref().unwrap_or_else(|| panic!("query {} holds without a witness", q.name));
         let failed = spec.fail.iter().filter(|&&b| !env[b as usize]).count();
         assert!(spec.admits(env) && budget.is_none_or(|k| failed <= k as usize), "query {}: witness not admitted", q.name);
@@ -180,15 +180,15 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     eprintln!("stages_ms={} check_ms={check_ms:.3} witnesses_ok={ok}", stages.join(","));
     let total = (parsed + start.elapsed()).as_secs_f64() * 1e3;
     let stages = sol.ms.iter().map(|(stage, time)| format!("{stage}_ms={time:.3}")).collect::<Vec<_>>().join(" ");
-    let (setup, factor, elimination, witness) =
-        (ms(sol.time.setup), ms(sol.time.factors), ms(sol.time.elimination), ms(sol.time.witness));
+    let (setup, factor, witness) =
+        (ms(sol.time.setup), ms(sol.time.factors), ms(sol.time.witness));
     let (cnf, sat_wall) = (ms(sol.time.cnf), ms(sol.time.sat_wall));
     let (vars, clauses) = (sol.time.cnf_vars, sol.time.cnf_clauses);
     let decode_check = witness + check_ms;
     println!(
-        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} inner={} block={} cut_routers={} cut_ranks={} static_cut_routers={routers} static_cut_ranks={ranks} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} elimination_ms={elimination:.3} witness_ms={witness:.3} check_ms={check_ms:.3} cnf_ms={cnf:.3} sat_wall_ms={sat_wall:.3} cnf_vars={vars} cnf_clauses={clauses} decode_check_ms={decode_check:.3}",
-        spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b).count(),
-        ms(parsed), sol.peak, sol.width.0, sol.width.1, sol.cut.0, sol.cut.1,
+        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} witness_ms={witness:.3} check_ms={check_ms:.3} cnf_ms={cnf:.3} sat_wall_ms={sat_wall:.3} cnf_vars={vars} cnf_clauses={clauses} decode_check_ms={decode_check:.3}",
+        spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b == Some(true)).count(),
+        ms(parsed), sol.peak,
     );
 }
 

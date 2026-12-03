@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Mixed, Node, TRUE};
 use crate::expr::{Def, Expr, Store};
-use crate::goal::Times;
+use crate::retained::Times;
 
 pub struct Cnf {
     vars: i32,
@@ -21,7 +21,12 @@ pub struct Cnf {
 impl Cnf {
     pub fn new(bits: u32) -> Self {
         let one = bits as i32 + 1;
-        Self { vars: one, clauses: vec![vec![one]], env: [(FALSE, -one), (TRUE, one)].into_iter().collect(), wires: Mixed::default() }
+        Self {
+            vars: one,
+            clauses: vec![vec![one]],
+            env: [(FALSE, -one), (TRUE, one)].into_iter().collect(),
+            wires: Mixed::default(),
+        }
     }
 
     fn fresh(&mut self) -> i32 {
@@ -33,7 +38,9 @@ impl Cnf {
     fn leaf(&mut self, bdd: &Bdd, root: Node) -> i32 {
         let mut stack = vec![(root, false)];
         while let Some((f, ready)) = stack.pop() {
-            if self.env.contains_key(&f) { continue; }
+            if self.env.contains_key(&f) {
+                continue;
+            }
             let (level, lo, hi) = bdd.decision(f).expect("a nonterminal must have children");
             let x = level as i32 + 1;
             let y = match (lo, hi) {
@@ -46,7 +53,12 @@ impl Cnf {
                 _ => {
                     let y = self.fresh();
                     let (l, h) = (self.env[&lo], self.env[&hi]);
-                    self.clauses.extend([vec![x, l, -y], vec![x, -l, y], vec![-x, h, -y], vec![-x, -h, y]]);
+                    self.clauses.extend([
+                        vec![x, l, -y],
+                        vec![x, -l, y],
+                        vec![-x, h, -y],
+                        vec![-x, -h, y],
+                    ]);
                     y
                 }
             };
@@ -62,13 +74,21 @@ impl Cnf {
             Expr::Wire(x) => x,
         };
         let id = x.abs();
-        if let Some(&y) = self.wires.get(&id) { return y * x.signum(); }
+        if let Some(&y) = self.wires.get(&id) {
+            return y * x.signum();
+        }
         let y = self.fresh();
         self.wires.insert(id, y);
         match &store.defs[id as usize - 1] {
             Def::Selection(rhs) => {
-                let r = self.lit(store, bdd, rhs.expect("an exported rank must have a definition"));
-                if y != r { self.clauses.extend([vec![-y, r], vec![y, -r]]); }
+                let r = self.lit(
+                    store,
+                    bdd,
+                    rhs.expect("an exported rank must have a definition"),
+                );
+                if y != r {
+                    self.clauses.extend([vec![-y, r], vec![y, -r]]);
+                }
             }
             Def::And(args) => {
                 let mut reverse = vec![y];
@@ -88,10 +108,16 @@ impl Cnf {
     }
 
     pub fn block(&mut self, order: &[u32], env: &[bool]) {
-        self.clauses.push(order.iter().zip(env).map(|(&l, &b)| {
-            let x = l as i32 + 1;
-            if b { -x } else { x }
-        }).collect());
+        self.clauses.push(
+            order
+                .iter()
+                .zip(env)
+                .map(|(&l, &b)| {
+                    let x = l as i32 + 1;
+                    if b { -x } else { x }
+                })
+                .collect(),
+        );
     }
 
     pub fn value(&self, wire: i32, model: &[bool]) -> bool {
@@ -99,23 +125,45 @@ impl Cnf {
     }
 
     /// Writes the current conjunction and returns one model, completing unused inputs as false.
-    pub fn solve(&self, store: &Store, q: &str, scope: &str, time: &mut Times) -> Option<Vec<bool>> {
+    pub fn solve(
+        &self,
+        store: &Store,
+        q: &str,
+        scope: &str,
+        time: &mut Times,
+    ) -> Option<Vec<bool>> {
         let start = Instant::now();
         let vars = self.vars as usize;
         let clauses = self.clauses.len();
-        eprintln!("solver_call query={q} scope={scope} cnf_vars={vars} cnf_clauses={clauses} expr_nodes={} selections_reserved={} selections_determined={} selections_unresolved={}",
-            store.defs.len(), store.reserved, store.determined, store.reserved - store.determined);
+        eprintln!(
+            "solver_call query={q} scope={scope} cnf_vars={vars} cnf_clauses={clauses} expr_nodes={} selections_reserved={} selections_determined={} selections_unresolved={}",
+            store.defs.len(),
+            store.reserved,
+            store.determined,
+            store.reserved - store.determined
+        );
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("hybrid-{}-{}.cnf", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            "hybrid-{}-{}.cnf",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
         let path = std::env::temp_dir().join(name);
-        let mut file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600)
-            .open(&path).expect("the DIMACS file must open");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("the DIMACS file must open");
         // The inherited descriptor keeps the file alive even if a timeout kills the parent.
         fs::remove_file(path).expect("the open DIMACS file must be unlinked");
         let mut writer = BufWriter::new(&mut file);
         writeln!(writer, "p cnf {vars} {clauses}").expect("the DIMACS header must be written");
         for clause in &self.clauses {
-            for lit in clause { write!(writer, "{lit} ").expect("a literal must be written"); }
+            for lit in clause {
+                write!(writer, "{lit} ").expect("a literal must be written");
+            }
             writeln!(writer, "0").expect("the clause must be terminated");
         }
         writer.flush().expect("DIMACS must be flushed");
@@ -126,17 +174,31 @@ impl Cnf {
         time.cnf_clauses += clauses;
         let start = Instant::now();
         let output = Command::new("/repos/.hybrid/venv/bin/z3")
-            .args(["-dimacs", "/dev/stdin"]).stdin(file).output().expect("z3 must run");
+            .args(["-dimacs", "/dev/stdin"])
+            .stdin(file)
+            .output()
+            .expect("z3 must run");
         time.sat_wall += start.elapsed();
-        assert!(output.status.success(), "z3 failed ({}): {}", output.status, String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "z3 failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         let text = std::str::from_utf8(&output.stdout).expect("z3 output must be UTF-8");
         match text.lines().find_map(|line| line.strip_prefix("s ")) {
             Some("UNSATISFIABLE") => None,
             Some("SATISFIABLE") => {
                 let mut model = vec![false; vars + 1];
-                for word in text.lines().filter_map(|line| line.strip_prefix("v ")).flat_map(str::split_whitespace) {
+                for word in text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("v "))
+                    .flat_map(str::split_whitespace)
+                {
                     let id: i32 = word.parse().expect("a model literal must be an integer");
-                    if id == 0 { return Some(model); }
+                    if id == 0 {
+                        return Some(model);
+                    }
                     model[id.unsigned_abs() as usize] = id > 0;
                 }
                 panic!("z3 must terminate its model with zero")
