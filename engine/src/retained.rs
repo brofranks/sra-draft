@@ -451,6 +451,10 @@ impl Goals<'_> {
         if self.live == FALSE {
             return None;
         }
+        assert!(
+            !q.no || self.fixed.iter().all(Option::is_some),
+            "an absence probe needs a complete environment"
+        );
         let f = self.query(q);
         eprintln!(
             "retained_eval query={} scope={scope} expr_nodes={} selections_reserved={} selections_determined={} selections_unresolved={}",
@@ -477,10 +481,12 @@ impl Goals<'_> {
                 .map(|levels| self.decode(&levels, Some(&cnf)))
         };
         if q.no {
-            assert!(
-                self.fixed.iter().all(Option::is_some),
-                "an absence probe needs a complete environment"
-            );
+            if let Some((env, state)) = &model {
+                assert!(
+                    self.spec.stable(env, state) && q.holds(state, self.spec.top),
+                    "absence probe witness fails the concrete check"
+                );
+            }
             return model.is_none().then(|| {
                 (
                     self.environment(self.live).expect("the probe is admitted"),
