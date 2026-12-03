@@ -3,6 +3,8 @@ and prefers its successor's, rank 0), m of them disjoint or chained, optionally 
 unrelated BAD GADGET (ring of 3). Every import edge has its own failure bit.
 
 Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss|legacy]
+  fam.py support L SPLICE OUT K independent|shared: L layers of K parallel
+  imports. SPLICE=1 inserts a two-router DISAGREE choice at the middle.
   ring n: one ring of n routers. apart m / chain m: m DISAGREE gadgets (rings of 2);
   chain adds gadget i router 0 -> gadget i+1 router 0, which offers rank 0 for the
   sender's direct route.
@@ -21,6 +23,43 @@ Usage: fam.py <family> <size> <odd 0|1> <out> [joint-miss|legacy]
 """
 import itertools
 import sys
+
+
+def support(layers, k, overlap, splice):
+    """The sink imports the source's route through one live offer at every layer."""
+    if layers < 2 or k not in (2, 3, 4) or overlap not in ("independent", "shared"):
+        raise ValueError("support needs L >= 2, K in 2..4 and independent or shared guards")
+    mid = layers // 2
+    partner = layers + 1
+    top = 2 if splice else 1
+    width = k + (overlap == "shared")
+    bits = layers * width + 2 * splice
+    origins = [0] + [top] * layers + ([1] if splice else [])
+    yield f"sym bits {bits} attrs 0 top {top}"
+    yield "origin " + " ".join(map(str, origins))
+    bit = 0
+    for v in range(1, layers + 1):
+        src = int(splice and v == mid + 1)
+        dst = int(splice and v == mid)
+        for j in range(k):
+            guard = f"e{bit + j}"
+            if overlap == "shared":
+                guard += f" e{bit + j + 1}"
+            yield f"edge {v - 1} {v} 1"
+            yield f"case {guard} : {src}>{dst}"
+        bit += width
+        if splice and v == mid:
+            # The incoming signal supplies A's direct rank 1. Only that rank
+            # continues down the chain. B always has its own direct route.
+            yield f"edge {v} {partner} 1"
+            yield f"case e{bit} : 1>0"
+            yield f"edge {partner} {v} 1"
+            yield f"case e{bit + 1} : 1>0"
+            bit += 2
+    yield f"query sink {layers} 0"
+    yield f"query absent no {layers} 0"
+    yield f"query joint {layers} 0 & {partner if splice else mid} 0"
+    yield f"query joint_miss {layers} 0 & {mid} {0 if splice else top}"
 
 
 def diamond(size, miss):
@@ -115,6 +154,11 @@ def emit(lines):
 
 
 kind, size, odd, out = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
+if kind == "support":
+    if sys.argv[3] not in ("0", "1") or len(sys.argv) != 7:
+        raise ValueError("usage: fam.py support L SPLICE OUT K independent|shared")
+    emit(support(size, int(sys.argv[5]), sys.argv[6], odd))
+    sys.exit()
 miss = sys.argv[5:] == ["joint-miss"]
 assert (size > 0 or kind == "mixed" and size == 0) and sys.argv[5:] in ([], ["joint-miss"], ["legacy"])
 if kind in ("diamond", "attrs", "attrs-constant", "exclusive", "exclusive-shared"):
