@@ -1,5 +1,8 @@
 //! Demand-driven rank equations over a shared environment and one routing state.
 
+mod projection;
+pub use projection::{Counters, Method};
+
 use std::ops::AddAssign;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -83,6 +86,7 @@ impl Inputs {
 
 #[derive(Clone, Default)]
 struct Memo {
+    slot: i32,
     selection: Option<Expr>,
     delivery: Option<Expr>,
     better: Option<Expr>,
@@ -310,6 +314,7 @@ impl<'a> Goals<'a> {
             return s;
         }
         let id = self.store.reserve();
+        self.memo[v][i].slot = id;
         self.memo[v][i].selection = Some(Expr::Wire(id));
         let rank = self.inputs.ranks[v][i].rank;
         let rhs = if rank > self.spec.origin[v] {
@@ -387,7 +392,7 @@ impl Goals<'_> {
         cnf
     }
 
-    fn decode(&mut self, levels: &[bool], cnf: Option<&Cnf>) -> Witness {
+    fn decode(&mut self, levels: &[bool], wire: impl Fn(i32) -> bool) -> Witness {
         let start = Instant::now();
         let env = self
             .spec
@@ -407,7 +412,7 @@ impl Goals<'_> {
                     let e = m.selection.expect("every rank must be defined");
                     let yes = match self.store.resolve(&mut self.bdd, e) {
                         Expr::Wire(x) => {
-                            cnf.expect("a retained wire needs a model").value(x, levels)
+                            wire(x)
                         }
                         Expr::Env(mut f) => {
                             while let Some((l, lo, hi)) = self.bdd.decision(f) {
@@ -473,12 +478,12 @@ impl Goals<'_> {
                 for (i, b) in path {
                     levels[i as usize + 1] = b;
                 }
-                self.decode(&levels, None)
+                self.decode(&levels, |_| unreachable!("all ranks are environment functions"))
             })
         } else {
             let cnf = self.build(f);
             cnf.solve(&self.store, &q.name, scope, &mut self.time)
-                .map(|levels| self.decode(&levels, Some(&cnf)))
+                .map(|levels| self.decode(&levels, |x| cnf.value(x, &levels)))
         };
         if q.no {
             if let Some((env, state)) = &model {
@@ -533,7 +538,7 @@ impl Goals<'_> {
         let mut cnf = self.build(f);
         let mut found = FALSE;
         while let Some(model) = cnf.solve(&self.store, &q.name, "projection", &mut self.time) {
-            let (env, state) = self.decode(&model, Some(&cnf));
+            let (env, state) = self.decode(&model, |x| cnf.value(x, &model));
             let admitted = self.spec.admits(&env)
                 && self.budget.is_none_or(|k| {
                     self.spec.fail.iter().filter(|&&i| !env[i as usize]).count() <= k as usize
@@ -551,7 +556,7 @@ impl Goals<'_> {
                 .collect();
             let point = self.bdd.cube(&lits);
             found = self.bdd.or(found, point);
-            cnf.block(&self.spec.order, &env);
+            cnf.block(&lits);
             eprintln!("projection_model query={}", q.name);
         }
         if q.no {

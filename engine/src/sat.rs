@@ -107,17 +107,12 @@ impl Cnf {
         self.clauses.push(vec![lit]);
     }
 
-    pub fn block(&mut self, order: &[u32], env: &[bool]) {
-        self.clauses.push(
-            order
-                .iter()
-                .zip(env)
-                .map(|(&l, &b)| {
-                    let x = l as i32 + 1;
-                    if b { -x } else { x }
-                })
-                .collect(),
-        );
+    /// Excludes the cube of BDD levels given in `lits`, possibly the empty cube.
+    pub fn block(&mut self, lits: &[(u32, bool)]) {
+        self.clauses.push(lits.iter().map(|&(level, up)| {
+            let id = level as i32 + 1;
+            if up { -id } else { id }
+        }).collect());
     }
 
     pub fn value(&self, wire: i32, model: &[bool]) -> bool {
