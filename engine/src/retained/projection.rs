@@ -47,10 +47,25 @@ impl AddAssign for Counters {
 
 impl Counters {
     pub fn report(&self, query: &str) {
-        eprintln!("projection_stats query={query} selections_expanded={} selections_determined={} determined_initial={} determined_regional={} selections_branched={} frames={} regions_certified={} peak_bdd_nodes={} models={} cubes={} cube_literals={} generalize_ms={:.3}",
-            self.expanded, self.initial + self.regional, self.initial, self.regional, self.branched,
-            self.frames, self.certified, self.peak, self.models, self.cubes, self.literals,
-            self.generalize.as_secs_f64() * 1000.0);
+        self.log("projection_stats", query);
+    }
+
+    fn log(&self, tag: &str, query: &str) {
+        eprintln!(
+            "{tag} query={query} selections_expanded={} selections_determined={} determined_initial={} determined_regional={} selections_branched={} frames={} regions_certified={} peak_bdd_nodes={} models={} cubes={} cube_literals={} generalize_ms={:.3}",
+            self.expanded,
+            self.initial + self.regional,
+            self.initial,
+            self.regional,
+            self.branched,
+            self.frames,
+            self.certified,
+            self.peak,
+            self.models,
+            self.cubes,
+            self.literals,
+            self.generalize.as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -89,7 +104,9 @@ impl Circuit {
         while let Some(e) = todo.pop() {
             let Expr::Wire(x) = e else { continue };
             let i = x.unsigned_abs() as usize;
-            if std::mem::replace(&mut seen[i], true) { continue; }
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
             let args: &[Expr] = match &g.store.defs[i - 1] {
                 Def::Selection(rhs) => rhs.as_slice(),
                 Def::And(args) => args,
@@ -98,7 +115,7 @@ impl Circuit {
             todo.extend_from_slice(&inputs[i]);
         }
         let active: Vec<_> = (1..n).filter(|&i| seen[i]).collect();
-        let gates = active.iter().copied().filter(|&i| matches!(g.store.defs[i-1], Def::And(_))).collect();
+        let gates = active.iter().copied().filter(|&i| matches!(g.store.defs[i - 1], Def::And(_))).collect();
         let mut choices = Vec::new();
         // Memo order is router, then candidate rank. An inlined rank is its RHS.
         for (lhs, rhs) in &mut ranks {
@@ -127,7 +144,9 @@ impl Circuit {
         let q = value(bdd, values, self.query);
         let mut valid = bdd.and(region, q);
         for &(lhs, rhs) in &self.ranks {
-            if lhs == rhs { continue; }
+            if lhs == rhs {
+                continue;
+            }
             let a = value(bdd, values, lhs);
             let b = value(bdd, values, rhs);
             let mismatch = bdd.xor(a, b);
@@ -150,24 +169,37 @@ fn generalize(bdd: &mut Bdd, mut bad: Node, model: &[bool]) -> Vec<Lit> {
     for i in (0..lits.len()).rev() {
         let lit = lits.remove(i);
         let cube = bdd.cube(&lits);
-        if bdd.and(root, cube) != FALSE { lits.insert(i, lit); }
+        if bdd.and(root, cube) != FALSE {
+            lits.insert(i, lit);
+        }
     }
     lits
 }
 
 impl Goals<'_> {
-    fn cubes(&mut self, c: &Circuit, q: &Query, first: bool, stats: &mut Counters) -> (Node, Option<Witness>) {
+    fn cubes(
+        &mut self,
+        c: &Circuit,
+        q: &Query,
+        first: bool,
+        stats: &mut Counters,
+    ) -> (Node, Option<Witness>) {
         let mut cnf = self.build(c.query);
         let mut covered = FALSE;
         while let Some(model) = cnf.solve(&self.store, &q.name, "cubes", &mut self.time) {
             stats.models += 1;
             let witness = self.decode(&model, |x| cnf.value(x, &model));
-            assert!(self.bdd.eval(self.live, |l| model[l as usize + 1])
-                && self.spec.stable(&witness.0, &witness.1) && q.holds(&witness.1, self.spec.top),
-                "projection witness fails the concrete check");
+            assert!(
+                self.bdd.eval(self.live, |l| model[l as usize + 1])
+                    && self.spec.stable(&witness.0, &witness.1)
+                    && q.holds(&witness.1, self.spec.top),
+                "projection witness fails the concrete check"
+            );
             let start = std::time::Instant::now();
             let mut values = vec![FALSE; c.inputs.len()];
-            for &i in &c.choices { values[i] = Node::from(cnf.value(i as i32, &model)); }
+            for &i in &c.choices {
+                values[i] = Node::from(cnf.value(i as i32, &model));
+            }
             let valid = c.certificate(&mut self.bdd, self.live, &mut values);
             let bad = self.bdd.diff(self.live, valid);
             let lits = generalize(&mut self.bdd, bad, &model);
@@ -179,7 +211,13 @@ impl Goals<'_> {
             stats.certified += 1;
             stats.literals += lits.len();
             stats.generalize += start.elapsed();
-            if first && !q.no { return (admitted, Some(witness)); }
+            if !first && stats.cubes.is_power_of_two() {
+                stats.peak = self.bdd.peak;
+                stats.log("projection_progress", &q.name);
+            }
+            if first && !q.no {
+                return (admitted, Some(witness));
+            }
         }
         (if q.no { self.bdd.diff(self.live, covered) } else { covered }, None)
     }
@@ -219,11 +257,21 @@ impl<'a> Frame<'a> {
             queued[i] = true;
             watch[i].push(i);
             for &arg in &c.inputs[i] {
-                if let Expr::Wire(x) = arg { watch[x.unsigned_abs() as usize].push(i); }
+                if let Expr::Wire(x) = arg {
+                    watch[x.unsigned_abs() as usize].push(i);
+                }
             }
         }
-        let mut f = Self { c, bdd, live, facts: vec![Facts::default(); n], trail: Vec::new(),
-            watch, queue: c.active.iter().copied().collect(), queued };
+        let mut f = Self {
+            c,
+            bdd,
+            live,
+            facts: vec![Facts::default(); n],
+            trail: Vec::new(),
+            watch,
+            queue: c.active.iter().copied().collect(),
+            queued,
+        };
         f.force(c.query, true, live);
         f
     }
@@ -243,26 +291,30 @@ impl<'a> Frame<'a> {
 
     fn force(&mut self, e: Expr, up: bool, region: Node) {
         let w = self.bdd.and(self.live, region);
-        if w == FALSE { return; }
+        if w == FALSE {
+            return;
+        }
         let x = match e {
             Expr::Wire(x) => x,
             Expr::Env(f) => {
-            let bad = if up { self.bdd.diff(w, f) } else { self.bdd.and(w, f) };
-            self.live = self.bdd.diff(self.live, bad);
-            return;
+                let bad = if up { self.bdd.diff(w, f) } else { self.bdd.and(w, f) };
+                self.live = self.bdd.diff(self.live, bad);
+                return;
             }
         };
         let i = x.unsigned_abs() as usize;
         let v = usize::from(up == (x > 0));
         let old = self.facts[i];
-        let conflict = self.bdd.and(w, old.region[1-v]);
+        let conflict = self.bdd.and(w, old.region[1 - v]);
         self.live = self.bdd.diff(self.live, conflict);
         let joined = self.bdd.or(old.region[v], w);
         if joined != old.region[v] {
             self.trail.push((i, old));
             self.facts[i].region[v] = joined;
             for &eq in &self.watch[i] {
-                if !std::mem::replace(&mut self.queued[eq], true) { self.queue.push_back(eq); }
+                if !std::mem::replace(&mut self.queued[eq], true) {
+                    self.queue.push_back(eq);
+                }
             }
         }
     }
@@ -271,7 +323,9 @@ impl<'a> Frame<'a> {
     fn propagate(&mut self) {
         while let Some(i) = self.queue.pop_front() {
             self.queued[i] = false;
-            if self.live == FALSE { break; }
+            if self.live == FALSE {
+                break;
+            }
             let out = Expr::Wire(i as i32);
             let [no, yes] = self.bounds(out);
             let c = self.c;
@@ -306,7 +360,9 @@ impl<'a> Frame<'a> {
         let mut first = None;
         let c = self.c;
         for &i in &c.choices {
-            if self.facts[i].total { continue; }
+            if self.facts[i].total {
+                continue;
+            }
             let [f, t] = self.facts[i].region;
             let known = self.bdd.or(f, t);
             let open = self.bdd.diff(self.live, known);
@@ -321,8 +377,12 @@ impl<'a> Frame<'a> {
     }
 
     fn restore(&mut self, mark: usize) {
-        for i in self.queue.drain(..) { self.queued[i] = false; }
-        for (i, old) in self.trail.drain(mark..).rev() { self.facts[i] = old; }
+        for i in self.queue.drain(..) {
+            self.queued[i] = false;
+        }
+        for (i, old) in self.trail.drain(mark..).rev() {
+            self.facts[i] = old;
+        }
     }
 
     fn absent(&mut self, domain: Node, covered: Node, pending: Node) -> Node {
@@ -332,15 +392,28 @@ impl<'a> Frame<'a> {
     }
 
     /// Returns the projected region and, for a positive decision, its wire functions.
-    fn search(mut self, domain: Node, no: bool, first: bool, stats: &mut Counters) -> (Node, Option<Vec<Node>>) {
+    fn search(
+        mut self,
+        domain: Node,
+        q: &Query,
+        first: bool,
+        stats: &mut Counters,
+    ) -> (Node, Option<Vec<Node>>) {
+        let no = q.no;
         let (mut covered, mut pending) = (FALSE, FALSE);
         let mut stack = Vec::new();
         loop {
             stats.frames += 1;
+            if !first && stats.frames.is_power_of_two() {
+                stats.peak = self.bdd.peak;
+                stats.log("projection_progress", &q.name);
+            }
             self.propagate();
             if first && no {
                 let absent = self.absent(domain, covered, pending);
-                if absent != FALSE { return (absent, None); }
+                if absent != FALSE {
+                    return (absent, None);
+                }
             }
             if self.live != FALSE {
                 if let Some((i, open)) = self.choose(stats) {
@@ -355,7 +428,9 @@ impl<'a> Frame<'a> {
                 let proven = self.c.certificate(self.bdd, self.live, &mut values);
                 if proven != FALSE {
                     stats.certified += 1;
-                    if first && !no { return (proven, Some(values)); }
+                    if first && !no {
+                        return (proven, Some(values));
+                    }
                     covered = self.bdd.or(covered, proven);
                 }
             }
@@ -363,7 +438,9 @@ impl<'a> Frame<'a> {
             self.live = FALSE;
             if first && no {
                 let absent = self.absent(domain, covered, pending);
-                if absent != FALSE { return (absent, None); }
+                if absent != FALSE {
+                    return (absent, None);
+                }
             }
             loop {
                 let Some(s) = stack.pop() else {
@@ -384,32 +461,48 @@ impl<'a> Frame<'a> {
 
 impl Goals<'_> {
     /// Searches or generalizes SAT models on the same complete system of equations.
+    ///
+    /// # Panics
+    ///
+    /// Complete-model blocking uses [`Goals::whole`]. Passing [`Method::Retained`]
+    /// for a nonempty domain panics.
     pub fn project(&mut self, q: &Query, method: Method, first: bool) -> (Node, Option<Witness>, Counters) {
-        if self.live == FALSE { return (FALSE, None, Counters { peak: self.bdd.peak, ..Counters::default() }); }
+        if self.live == FALSE {
+            return (FALSE, None, Counters { peak: self.bdd.peak, ..Counters::default() });
+        }
         let old_peak = self.bdd.peak;
         self.bdd.peak = self.bdd.size();
         let before = (self.store.reserved, self.store.determined);
         let query = self.query(q);
         let c = Circuit::new(self, query);
-        let mut stats = Counters { expanded: self.store.reserved - before.0,
-            initial: self.store.determined - before.1, ..Counters::default() };
+        let mut stats = Counters {
+            expanded: self.store.reserved - before.0,
+            initial: self.store.determined - before.1,
+            ..Counters::default()
+        };
         let (answer, mut witness) = match method {
             Method::Cubes => self.cubes(&c, q, first, &mut stats),
             Method::Lazy => {
                 let domain = self.live;
-                let (answer, functions) = Frame::new(&c, &mut self.bdd, domain).search(domain, q.no, first, &mut stats);
+                let (answer, functions) =
+                    Frame::new(&c, &mut self.bdd, domain).search(domain, q, first, &mut stats);
                 let witness = functions.map(|fs| {
                     let env = self.environment(answer).expect("a certificate must contain an environment");
-                    let mut levels = vec![false; env.len()+1];
-                    for (&l, &b) in self.spec.order.iter().zip(&env) { levels[l as usize+1] = b; }
-                    let truth: Vec<_> = fs.iter().map(|&f| self.bdd.eval(f, |l| levels[l as usize+1])).collect();
+                    let mut levels = vec![false; env.len() + 1];
+                    for (&l, &b) in self.spec.order.iter().zip(&env) {
+                        levels[l as usize + 1] = b;
+                    }
+                    let truth: Vec<_> =
+                        fs.iter().map(|&f| self.bdd.eval(f, |l| levels[l as usize + 1])).collect();
                     self.decode(&levels, |x| truth[x.unsigned_abs() as usize] == (x > 0))
                 });
                 (answer, witness)
             }
             Method::Retained => unreachable!("complete-model blocking uses whole"),
         };
-        if first && q.no { witness = self.environment(answer).map(|env| (env, Vec::new())); }
+        if first && q.no {
+            witness = self.environment(answer).map(|env| (env, Vec::new()));
+        }
         stats.peak = self.bdd.peak;
         self.bdd.peak = old_peak.max(stats.peak);
         (answer, witness, stats)

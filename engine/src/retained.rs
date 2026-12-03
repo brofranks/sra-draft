@@ -411,9 +411,7 @@ impl Goals<'_> {
                 for (m, r) in memo.iter().zip(ranks) {
                     let e = m.selection.expect("every rank must be defined");
                     let yes = match self.store.resolve(&mut self.bdd, e) {
-                        Expr::Wire(x) => {
-                            wire(x)
-                        }
+                        Expr::Wire(x) => wire(x),
                         Expr::Env(mut f) => {
                             while let Some((l, lo, hi)) = self.bdd.decision(f) {
                                 if values.contains_key(&f) {

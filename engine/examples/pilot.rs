@@ -19,6 +19,10 @@
 //!
 //! The `sym-project` engine prints one exact environment count and hash per
 //! named query, in file order, using the complete unspecialized spec.
+//! On this branch it blocks complete SAT models. The `sym-project-lazy` and
+//! `sym-project-cubes` modes print the same summary using selection search
+//! and generalized SAT cubes. Their decision modes are `sym-lazy` and
+//! `sym-cubes`. Both report counters for each query.
 
 #[path = "pilot/projection.rs"]
 mod projection;
