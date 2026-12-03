@@ -16,6 +16,12 @@
 //!
 //! Every query of a `file:` spec on the lifted engine over BDD guards: `sym-all`
 //! ([`hybrid_search::solve::solve`]).
+//!
+//! The `sym-project` engine prints one exact environment count and hash per
+//! named query, in file order, using the complete unspecialized spec.
+
+#[path = "pilot/projection.rs"]
+mod projection;
 
 use std::rc::Rc;
 use std::time::Instant;
@@ -187,6 +193,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let engine = args.get(5).map_or("table", String::as_str);
     let budget = args.get(6).map(|b| b.parse().unwrap());
+    if engine == "sym-project" {
+        return projection::run(&args[1][5..], budget);
+    }
     if engine == "sym-all" {
         return sym_solve(&args[1][5..], budget);
     }
