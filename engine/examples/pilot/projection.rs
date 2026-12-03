@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use hybrid_search::bdd::{self, Bdd, Node, TRUE};
-use hybrid_search::goal::Goals;
+use hybrid_search::retained::Goals;
 use hybrid_search::spec::Spec;
 
 // Counts use little-endian decimal limbs, including an empty vector for zero.
@@ -100,9 +100,9 @@ pub fn run(path: &str, budget: Option<u32>) {
         order.sort_unstable();
         let mut goals = Goals::new(&spec, budget);
         for (i, q) in queries.iter().enumerate() {
-            let root = goals.whole(q, None);
+            let root = goals.whole(q);
             // A later question may compact the store and renumber this root.
-            let (count, hash) = summary(&goals.eng.bdd, root, &order);
+            let (count, hash) = summary(&goals.bdd, root, &order);
             println!("projection={i} query={} count={count} hash={hash:032x}", q.name);
         }
     }).unwrap().join().unwrap();

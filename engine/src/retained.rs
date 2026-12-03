@@ -296,6 +296,7 @@ impl Goals<'_> {
     }
 
     fn query(&mut self, q: &Query) -> Expr {
+        self.compact();
         let start = Instant::now();
         let f = self.formula(q);
         self.time.factors += start.elapsed();
@@ -323,5 +324,51 @@ impl Goals<'_> {
             return model.is_none().then(|| (self.environment(self.live).expect("the probe is admitted"), Vec::new()));
         }
         model
+    }
+}
+
+impl Goals<'_> {
+    fn visit_env(&mut self, mut visit: impl FnMut(&mut Node)) {
+        visit(&mut self.live);
+        self.preds.iter_mut().for_each(&mut visit);
+        self.store.visit_env(&mut visit);
+        for e in self.guards.values_mut() {
+            if let Expr::Env(f) = e { visit(f); }
+        }
+        for m in self.memo.iter_mut().flatten() {
+            for e in [&mut m.selection, &mut m.better, &mut m.delivery] {
+                if let Some(Expr::Env(f)) = e { visit(f); }
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.bdd.crowded() {
+            let mut roots = Vec::new();
+            self.visit_env(|f| roots.push(*f));
+            let map = self.bdd.compact(&roots);
+            self.visit_env(|f| *f = map[*f as usize]);
+            self.store.reindex();
+        }
+    }
+
+    /// Projects by blocking one complete environment per model until UNSAT.
+    pub fn whole(&mut self, q: &Query) -> Node {
+        let f = self.query(q);
+        let mut cnf = self.build(f);
+        let mut found = FALSE;
+        while let Some(model) = cnf.solve(&self.store, &q.name, "projection", &mut self.time) {
+            let (env, state) = self.decode(&model, Some(&cnf));
+            let admitted = self.spec.admits(&env) && self.budget.is_none_or(|k|
+                self.spec.fail.iter().filter(|&&i| !env[i as usize]).count() <= k as usize);
+            assert!(admitted && self.spec.stable(&env, &state) && q.holds(&state, self.spec.top),
+                "projection witness fails the concrete check");
+            let lits: Vec<_> = self.spec.order.iter().copied().zip(env.iter().copied()).collect();
+            let point = self.bdd.cube(&lits);
+            found = self.bdd.or(found, point);
+            cnf.block(&self.spec.order, &env);
+            eprintln!("projection_model query={}", q.name);
+        }
+        if q.no { self.bdd.diff(self.live, found) } else { found }
     }
 }

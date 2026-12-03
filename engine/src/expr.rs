@@ -149,3 +149,25 @@ impl Store {
         }
     }
 }
+
+impl Store {
+    pub fn visit_env(&mut self, mut visit: impl FnMut(&mut Node)) {
+        for def in &mut self.defs {
+            let args = match def {
+                Def::Selection(rhs) => rhs.as_mut_slice(),
+                Def::And(args) => args.as_mut_slice(),
+            };
+            for e in args {
+                if let Expr::Env(f) = e { visit(f); }
+            }
+        }
+        self.known.iter_mut().flatten().for_each(visit);
+    }
+
+    pub fn reindex(&mut self) {
+        self.gates.clear();
+        for (i, def) in self.defs.iter().enumerate() {
+            if let Def::And(args) = def { self.gates.insert(args.clone(), i as i32 + 1); }
+        }
+    }
+}
