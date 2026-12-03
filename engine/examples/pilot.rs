@@ -23,6 +23,8 @@
 #[path = "pilot/projection.rs"]
 mod projection;
 
+use hybrid_search::retained::Method;
+
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -148,7 +150,7 @@ fn all(path: &str, engine: &str, budget: Option<u32>) {
 }
 
 /// Every query of a spec file (`sym-all`): [`hybrid_search::solve::solve`] on every core.
-fn sym_solve(path: &str, budget: Option<u32>) {
+fn sym_solve(path: &str, budget: Option<u32>, method: Method, engine: &str) {
     let start = Instant::now();
     let (spec, queries) = spec::Spec::parse(&std::fs::read_to_string(path).unwrap());
     let parsed = start.elapsed();
@@ -156,7 +158,10 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     eprintln!("parse_ms={:.3}", ms(parsed));
     let start = Instant::now();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let sol = hybrid_search::solve::solve(&spec, &queries, budget, threads);
+    let sol = hybrid_search::solve::solve_with(&spec, &queries, budget, threads, method);
+    if method != Method::Retained {
+        for (q, stats) in queries.iter().zip(&sol.counters) { stats.report(&q.name); }
+    }
     let answers: String = sol.answers.iter().map(|b| match b { Some(true) => '1', Some(false) => '0', None => '?' }).collect();
     for (q, a) in queries.iter().zip(&sol.answers) {
         if a.is_none() { eprintln!("query={} unknown_reason=no_absence_witness_in_small_probes", q.name); }
@@ -186,7 +191,7 @@ fn sym_solve(path: &str, budget: Option<u32>) {
     let (vars, clauses) = (sol.time.cnf_vars, sol.time.cnf_clauses);
     let decode_check = witness + check_ms;
     println!(
-        "file={path} engine=sym-all bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} witness_ms={witness:.3} check_ms={check_ms:.3} cnf_ms={cnf:.3} sat_wall_ms={sat_wall:.3} cnf_vars={vars} cnf_clauses={clauses} decode_check_ms={decode_check:.3}",
+        "file={path} engine={engine} bits={} routes={} queries={} refuted={refuted} groups={} asked={} threads={threads} sat={} parse_ms={:.3} total_ms={total:.1} peak={} answers={answers} witnesses_ok={ok} {stages} setup_ms={setup:.3} factor_ms={factor:.3} witness_ms={witness:.3} check_ms={check_ms:.3} cnf_ms={cnf:.3} sat_wall_ms={sat_wall:.3} cnf_vars={vars} cnf_clauses={clauses} decode_check_ms={decode_check:.3}",
         spec.bits, spec.top + 1, queries.len(), sol.groups, sol.asked, sol.answers.iter().filter(|&&b| b == Some(true)).count(),
         ms(parsed), sol.peak,
     );
@@ -196,11 +201,14 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let engine = args.get(5).map_or("table", String::as_str);
     let budget = args.get(6).map(|b| b.parse().unwrap());
-    if engine == "sym-project" {
-        return projection::run(&args[1][5..], budget);
-    }
-    if engine == "sym-all" {
-        return sym_solve(&args[1][5..], budget);
+    match engine {
+        "sym-project" => return projection::run(&args[1][5..], budget, Method::Retained),
+        "sym-project-lazy" => return projection::run(&args[1][5..], budget, Method::Lazy),
+        "sym-project-cubes" => return projection::run(&args[1][5..], budget, Method::Cubes),
+        "sym-all" => return sym_solve(&args[1][5..], budget, Method::Retained, engine),
+        "sym-lazy" => return sym_solve(&args[1][5..], budget, Method::Lazy, engine),
+        "sym-cubes" => return sym_solve(&args[1][5..], budget, Method::Cubes, engine),
+        _ => (),
     }
     if engine.ends_with("-all") {
         return all(&args[1][5..], engine, budget);

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::bdd::stack;
-use crate::retained::{Goals, Times, Witness};
+use crate::retained::{Counters, Goals, Method, Times, Witness};
 use crate::screen::{Backward, Candidate, WIDE, screen};
 use crate::spec::{Edge, Lit, Query, Spec, classes};
 
@@ -21,6 +21,7 @@ use crate::spec::{Edge, Lit, Query, Spec, classes};
 #[derive(Debug, Default)]
 pub struct Solution {
     pub answers: Vec<Option<bool>>,
+    pub counters: Vec<Counters>,
     /// Per query, how it was decided: `f` forward screen, `b` backward check on the whole
     /// spec, and per group asked `B` backward check, `s` a small region, `e` or `E` exact
     /// questions (without or with a witness); letters with counts.
@@ -51,6 +52,8 @@ struct Job {
 
 /// Everything the groups share.
 struct Shared<'a> {
+    method: Method,
+    counters: Mutex<Vec<Counters>>,
     spec: &'a Spec,
     queries: &'a [Query],
     budget: Option<u32>,
@@ -70,6 +73,11 @@ struct Shared<'a> {
 /// The answers to `queries` within the admitted environments with at most `budget` failures,
 /// on `threads` workers.
 pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize) -> Solution {
+    solve_with(spec, queries, budget, threads, Method::Retained)
+}
+
+/// Answers decision queries with the same screen, class sharing, and probe schedule.
+pub fn solve_with(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize, method: Method) -> Solution {
     assert!(spec.attrs == 0, "retained selections require attrs 0");
     let mut ms = Vec::new();
     let mut clock = std::time::Instant::now();
@@ -104,7 +112,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     let split = (!spec.preds.is_empty() || !spec.assume.is_empty()) && spec.independent_prefix();
     let (sigs, envs) = if split { classes(spec).into_iter().unzip() } else { (Vec::new(), Vec::new()) };
     lap("classes", &mut ms);
-    let shared = Shared { spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![Some(false); queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
+    let shared = Shared { method, counters: Mutex::new(vec![Counters::default(); queries.len()]), spec, queries, budget, sigs, envs, facts, hits: Mutex::new(vec![Some(false); queries.len()]), witness: Mutex::new(vec![None; queries.len()]), how: Mutex::new(how), taken: Mutex::new(HashSet::new()), back };
     // A predicate no edge reads changes no answer, so it is left free.
     let readers = spec.readers();
     let mut index: HashMap<Vec<Option<bool>>, usize> = HashMap::new();
@@ -146,6 +154,7 @@ pub fn solve(spec: &Spec, queries: &[Query], budget: Option<u32>, threads: usize
     lap("groups", &mut ms);
     let how = shared.how.into_inner().unwrap().iter().map(|h| counted(h)).collect();
     Solution {
+        counters: shared.counters.into_inner().unwrap(),
         answers: shared.hits.into_inner().unwrap(),
         witness: shared.witness.into_inner().unwrap(),
         ms,
@@ -175,6 +184,13 @@ fn counted(letters: &str) -> String {
 }
 
 impl Shared<'_> {
+    fn decision(&self, i: usize, q: &Query, goals: &mut Goals<'_>, scope: &str) -> Option<Witness> {
+        if self.method == Method::Retained { return goals.decide(q, scope); }
+        let (_, witness, counts) = goals.project(q, self.method, true);
+        self.counters.lock().unwrap()[i] += counts;
+        witness
+    }
+
     fn admits(&self, job: &Job, f: &Candidate) -> bool {
         job.members.is_empty() || job.members.iter().any(|&m|
             f.pred.iter().all(|&(k, b)| self.sigs[m][k as usize] == b))
@@ -238,7 +254,7 @@ impl Shared<'_> {
                     local = full.probe(around, up, q.no);
                     &mut local
                 };
-                model = probe.decide(q, if up { "probe_up" } else { "probe_down" });
+                model = self.decision(i, q, probe, if up { "probe_up" } else { "probe_down" });
                 peak = peak.max(probe.bdd.peak);
                 time += std::mem::take(&mut probe.time);
                 if k >= 2 { spent += probe.reserved(); }
@@ -246,7 +262,9 @@ impl Shared<'_> {
             }
             let probed = model.is_some();
             if !probed && refuted(i) { continue; }
-            if !probed && !q.no { model = full.decide(q, "full"); }
+            if !probed && (!q.no || self.method != Method::Retained) {
+                model = self.decision(i, q, &mut full, "full");
+            }
             let hit = model.is_some();
             if let Some((mut env, state)) = model {
                 // Restore the independent prefix bits from a member of this class.
@@ -255,11 +273,11 @@ impl Shared<'_> {
                 }
                 self.witness.lock().unwrap()[i].get_or_insert((env, state));
                 self.hits.lock().unwrap()[i] = Some(true);
-            } else if q.no {
+            } else if q.no && self.method == Method::Retained {
                 let mut hits = self.hits.lock().unwrap();
                 if hits[i] != Some(true) { hits[i] = None; }
             }
-            self.how.lock().unwrap()[i].push(if probed { 's' } else if q.no { '?' } else if hit { 'E' } else { 'e' });
+            self.how.lock().unwrap()[i].push(if probed { 's' } else if q.no && self.method == Method::Retained { '?' } else if hit { 'E' } else { 'e' });
         }
         time += full.time;
         Some((peak.max(full.bdd.peak), time))

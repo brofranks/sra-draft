@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use hybrid_search::bdd::{self, Bdd, Node, TRUE};
-use hybrid_search::retained::Goals;
+use hybrid_search::retained::{Goals, Method};
 use hybrid_search::spec::Spec;
 
 // Counts use little-endian decimal limbs, including an empty vector for zero.
@@ -92,7 +92,7 @@ fn summary(bdd: &Bdd, root: Node, order: &[(u32, u32)]) -> (String, u128) {
 }
 
 /// Prints the full admitted answer for each query on the original spec.
-pub fn run(path: &str, budget: Option<u32>) {
+pub fn run(path: &str, budget: Option<u32>, method: Method) {
     let (spec, queries) = Spec::parse(&std::fs::read_to_string(path).unwrap());
     let stack = bdd::stack(spec.order.len().max(spec.origin.len()));
     std::thread::Builder::new().stack_size(stack).spawn(move || {
@@ -100,7 +100,13 @@ pub fn run(path: &str, budget: Option<u32>) {
         order.sort_unstable();
         let mut goals = Goals::new(&spec, budget);
         for (i, q) in queries.iter().enumerate() {
-            let root = goals.whole(q);
+            let root = if method == Method::Retained {
+                goals.whole(q)
+            } else {
+                let (answer, _, counters) = goals.project(q, method, false);
+                counters.report(&q.name);
+                answer
+            };
             // A later question may compact the store and renumber this root.
             let (count, hash) = summary(&goals.bdd, root, &order);
             println!("projection={i} query={} count={count} hash={hash:032x}", q.name);
