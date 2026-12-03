@@ -150,6 +150,11 @@ impl Bdd {
         Ok((vars, clauses))
     }
 
+    /// The variable level and low and high children of a decision node.
+    pub fn decision(&self, f: Node) -> Option<(u32, Node, Node)> {
+        (f > TRUE).then(|| self.nodes[f as usize])
+    }
+
     /// Whether the store has grown enough since the last compaction to compact it.
     pub fn crowded(&self) -> bool {
         self.nodes.len() > (2 * self.kept).max(COMPACT_MIN)
