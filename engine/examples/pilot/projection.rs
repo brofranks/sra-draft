@@ -101,6 +101,8 @@ pub fn run(path: &str, budget: Option<u32>) {
         let mut goals = Goals::new(&spec, budget);
         for (i, q) in queries.iter().enumerate() {
             let root = goals.whole(q, None);
+            let (inner, block) = goals.width();
+            eprintln!("projection_width query={} inner={inner} block={block}", q.name);
             // A later question may compact the store and renumber this root.
             let (count, hash) = summary(&goals.eng.bdd, root, &order);
             println!("projection={i} query={} count={count} hash={hash:032x}", q.name);
