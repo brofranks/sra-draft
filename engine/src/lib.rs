@@ -1,6 +1,7 @@
 //! Prototype one-world stable-routing search over a symbolic input universe.
 
 pub mod bdd;
+mod expr;
 pub mod goal;
 mod sat;
 pub mod scenario;
