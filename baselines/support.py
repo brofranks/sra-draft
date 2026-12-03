@@ -1,6 +1,6 @@
 """Independent layer DP for the support family.
 
-Usage: support.py L K independent|shared SPLICE none|1 decision|projection.
+Usage: support.py L K independent|shared SPLICE none|1 decision|projection [QUERY ...].
 A signal entering a layer can continue through any enabled offer. Once lost,
 it cannot reappear: at the splice only the rank supplied by upstream can
 continue. The two-router truth table retains both choices on the same state.
@@ -86,12 +86,14 @@ def signature(layers, k, shared, splice, query, budget, project):
 
 
 def main():
-    layers, k, overlap, splice, budget, mode = sys.argv[1:]
+    layers, k, overlap, splice, budget, mode, *queries = sys.argv[1:]
     assert int(layers) >= 2 and int(k) in (2, 3, 4) and overlap in ("independent", "shared")
     assert splice in ("0", "1") and budget in ("none", "1") and mode in ("decision", "projection")
     if hasattr(sys, "set_int_max_str_digits"):
         sys.set_int_max_str_digits(0)
-    for query in ("sink", "absent", "joint", "joint_miss"):
+    names = ("sink", "absent", "joint", "joint_miss")
+    for query in queries or names:
+        assert query in names
         result = signature(int(layers), int(k), overlap == "shared", splice == "1", query,
                            None if budget == "none" else 1, mode == "projection")
         print(f"query={query} {result}", flush=True)
