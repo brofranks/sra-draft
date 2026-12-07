@@ -1,0 +1,12 @@
+# Cycles: independent and chained DISAGREE gadgets, with and without a BAD GADGET.
+apart 4 - none project 2 4 8 16 32 64
+apart 4 - none decide 2 4 8 16 32 64
+apart 4 - none smt 2 4 8 16 32 64
+apart 4 odd none project 2 4 8 16 32 64
+apart 4 odd none decide 2 4 8 16 32 64
+chain 4 - none project 2 4 8 16 32 64
+chain 4 - none decide 2 4 8 16 32 64
+chain 4 - none smt 2 4 8 16 32 64
+chain 4 odd none project 2 4 8 16 32 64
+chain 4 odd 1 project 2 4 8 16 32 64
+chain 4 odd none decide 2 4 8 16 32 64

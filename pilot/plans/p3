@@ -1,0 +1,6 @@
+# Dense cycles.
+clique 2 - none project 3 4 5 6 8 10 12 16
+clique 2 - none decide 3 4 5 6 8 10 12 16 24 32
+clique 2 - none smt 3 4 5 6 8 10 12 16 24 32
+clique 2 - 1 project 3 4 5 6 8 10 12 16
+clique 2 - 1 decide 3 4 5 6 8 10 12 16 24 32
