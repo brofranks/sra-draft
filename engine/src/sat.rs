@@ -9,7 +9,15 @@ use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Mixed, Node, TRUE};
 use crate::expr::{Def, Expr, Store};
-use crate::retained::Times;
+
+/// Time and size of the CNF handoffs.
+#[derive(Default, Debug)]
+pub struct SatTime {
+    pub cnf: std::time::Duration,
+    pub solver: std::time::Duration,
+    pub vars: usize,
+    pub clauses: usize,
+}
 
 pub struct Cnf {
     vars: i32,
@@ -125,7 +133,7 @@ impl Cnf {
         store: &Store,
         q: &str,
         scope: &str,
-        time: &mut Times,
+        time: &mut SatTime,
     ) -> Option<Vec<bool>> {
         let start = Instant::now();
         let vars = self.vars as usize;
@@ -165,15 +173,15 @@ impl Cnf {
         drop(writer);
         file.rewind().expect("DIMACS input must rewind");
         time.cnf += start.elapsed();
-        time.cnf_vars += vars;
-        time.cnf_clauses += clauses;
+        time.vars += vars;
+        time.clauses += clauses;
         let start = Instant::now();
-        let output = Command::new("/repos/.hybrid/venv/bin/z3")
+        let output = Command::new(std::env::var("HYBRID_Z3").unwrap_or_else(|_| "/repos/.hybrid/venv/bin/z3".into()))
             .args(["-dimacs", "/dev/stdin"])
             .stdin(file)
             .output()
             .expect("z3 must run");
-        time.sat_wall += start.elapsed();
+        time.solver += start.elapsed();
         assert!(
             output.status.success(),
             "z3 failed ({}): {}",

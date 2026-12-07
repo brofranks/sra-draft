@@ -1,12 +1,8 @@
-//! Prototype one-world stable-routing search over a symbolic input universe.
+//! Prototype rank-free stable-routing search: routes are records of symbolic fields.
 
 pub mod bdd;
-mod expr;
-pub mod retained;
-mod sat;
-pub mod scenario;
-pub mod screen;
-pub mod search;
-pub mod solve;
-pub mod spec;
-pub mod table;
+pub mod expr;
+pub mod net;
+pub mod rec;
+pub mod route;
+pub mod sat;

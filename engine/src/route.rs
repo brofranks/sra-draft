@@ -1,0 +1,347 @@
+//! Route operations written once over any Boolean algebra: guard tests, policy updates,
+//! lexicographic preference, and best-route selection over symbolic records.
+//!
+//! A record is a vector of Boolean values: the valid bit, then every field's bits LSB first
+//! (see [`Schema`]). An invalid record has every bit false, so equality of records is plain
+//! bitwise equality.
+
+use crate::bdd::{Bdd, FALSE, Node, TRUE};
+use crate::expr::{Expr, Store};
+use crate::net::{Case, Cmp, Guard, Net, Origin, Schema, Test, Upd, Val};
+
+/// A Boolean algebra over environment variables.
+pub trait Alg {
+    type T: Copy + PartialEq;
+    fn konst(&mut self, b: bool) -> Self::T;
+    fn env(&mut self, v: u32) -> Self::T;
+    fn and(&mut self, a: Self::T, b: Self::T) -> Self::T;
+    fn not(&mut self, a: Self::T) -> Self::T;
+
+    fn or(&mut self, a: Self::T, b: Self::T) -> Self::T {
+        let (na, nb) = (self.not(a), self.not(b));
+        let n = self.and(na, nb);
+        self.not(n)
+    }
+
+    fn ite(&mut self, c: Self::T, a: Self::T, b: Self::T) -> Self::T {
+        let x = self.and(c, a);
+        let nc = self.not(c);
+        let y = self.and(nc, b);
+        self.or(x, y)
+    }
+
+    fn xnor(&mut self, a: Self::T, b: Self::T) -> Self::T {
+        let na = self.not(a);
+        self.ite(b, a, na)
+    }
+
+    fn lit(&mut self, v: u32, pos: bool) -> Self::T {
+        let x = self.env(v);
+        if pos { x } else { self.not(x) }
+    }
+
+    fn all(&mut self, xs: impl IntoIterator<Item = Self::T>) -> Self::T {
+        let mut acc = self.konst(true);
+        for x in xs {
+            acc = self.and(acc, x);
+        }
+        acc
+    }
+
+    fn any(&mut self, xs: impl IntoIterator<Item = Self::T>) -> Self::T {
+        let mut acc = self.konst(false);
+        for x in xs {
+            acc = self.or(acc, x);
+        }
+        acc
+    }
+}
+
+/// BDDs whose variables `0..env` are the environment bits.
+pub struct Bdds<'a>(pub &'a mut Bdd);
+
+impl Alg for Bdds<'_> {
+    type T = Node;
+    fn konst(&mut self, b: bool) -> Node {
+        if b { TRUE } else { FALSE }
+    }
+    fn env(&mut self, v: u32) -> Node {
+        self.0.lit(v, true)
+    }
+    fn and(&mut self, a: Node, b: Node) -> Node {
+        self.0.and(a, b)
+    }
+    fn not(&mut self, a: Node) -> Node {
+        self.0.not(a)
+    }
+    fn or(&mut self, a: Node, b: Node) -> Node {
+        self.0.or(a, b)
+    }
+}
+
+/// Shared Boolean circuits whose environment-only parts stay BDDs.
+pub struct Exprs<'a> {
+    pub bdd: &'a mut Bdd,
+    pub store: &'a mut Store,
+}
+
+impl Alg for Exprs<'_> {
+    type T = Expr;
+    fn konst(&mut self, b: bool) -> Expr {
+        Expr::Env(if b { TRUE } else { FALSE })
+    }
+    fn env(&mut self, v: u32) -> Expr {
+        Expr::Env(self.bdd.lit(v, true))
+    }
+    fn and(&mut self, a: Expr, b: Expr) -> Expr {
+        self.store.and(self.bdd, [a, b])
+    }
+    fn not(&mut self, a: Expr) -> Expr {
+        a.not(self.bdd)
+    }
+}
+
+/// Concrete evaluation under one environment.
+pub struct Conc<'a>(pub &'a [bool]);
+
+impl Alg for Conc<'_> {
+    type T = bool;
+    fn konst(&mut self, b: bool) -> bool {
+        b
+    }
+    fn env(&mut self, v: u32) -> bool {
+        self.0[v as usize]
+    }
+    fn and(&mut self, a: bool, b: bool) -> bool {
+        a && b
+    }
+    fn not(&mut self, a: bool) -> bool {
+        !a
+    }
+}
+
+/// The bits of field `f` of record `r`, LSB first.
+fn field<'r, T>(s: &Schema, r: &'r [T], f: usize) -> &'r [T] {
+    let o = s.offs[f] as usize;
+    &r[o..o + s.widths[f] as usize]
+}
+
+/// Whether `x < y` and whether `x == y`, for bit-vectors LSB first.
+fn less<A: Alg>(a: &mut A, x: &[A::T], y: &[A::T]) -> (A::T, A::T) {
+    let (mut lt, mut eq) = (a.konst(false), a.konst(true));
+    for i in (0..x.len()).rev() {
+        let (nx, ny) = (a.not(x[i]), a.not(y[i]));
+        let here = a.and(nx, y[i]);
+        let step = a.and(eq, here);
+        lt = a.or(lt, step);
+        let same = a.ite(x[i], y[i], ny);
+        eq = a.and(eq, same);
+    }
+    (lt, eq)
+}
+
+/// Whether bit-vector `x` (LSB first) is below the constant `k`, and whether it equals it.
+fn less_k<A: Alg>(a: &mut A, x: &[A::T], k: u64) -> (A::T, A::T) {
+    let y: Vec<_> = (0..x.len()).map(|i| a.konst(k >> i & 1 == 1)).collect();
+    if k >> x.len() != 0 {
+        let t = a.konst(true);
+        let f = a.konst(false);
+        return (t, f);
+    }
+    less(a, x, &y)
+}
+
+pub fn test<A: Alg>(a: &mut A, s: &Schema, r: &[A::T], t: &Test) -> A::T {
+    match *t {
+        Test::Env(v, b) => a.lit(v, b),
+        Test::Bit(f, i, b) => {
+            let x = r[s.bit(f, i)];
+            if b { x } else { a.not(x) }
+        }
+        Test::Cmp(f, cmp, k) => {
+            let (lt, eq) = less_k(a, field(s, r, f), k);
+            match cmp {
+                Cmp::Eq => eq,
+                Cmp::Ne => a.not(eq),
+                Cmp::Lt => lt,
+                Cmp::Ge => a.not(lt),
+            }
+        }
+    }
+}
+
+pub fn guard<A: Alg>(a: &mut A, s: &Schema, r: &[A::T], g: &Guard) -> A::T {
+    let mut any = a.konst(false);
+    for term in g {
+        let mut all = a.konst(true);
+        for t in term {
+            let x = test(a, s, r, t);
+            all = a.and(all, x);
+        }
+        any = a.or(any, all);
+    }
+    any
+}
+
+/// The record with `upds` applied, and whether no addition overflowed.
+fn update<A: Alg>(a: &mut A, s: &Schema, r: &[A::T], upds: &[Upd]) -> (Vec<A::T>, A::T) {
+    let mut out = r.to_vec();
+    let mut ok = a.konst(true);
+    for u in upds {
+        match *u {
+            Upd::Set(f, k) => {
+                for i in 0..s.widths[f] {
+                    out[s.bit(f, i)] = a.konst(k >> i & 1 == 1);
+                }
+            }
+            Upd::Bit(f, i, b) => out[s.bit(f, i)] = a.konst(b),
+            Upd::Add(f, k) => {
+                let mut carry = a.konst(false);
+                for i in 0..s.widths[f] {
+                    let p = s.bit(f, i);
+                    let kb = a.konst(k >> i & 1 == 1);
+                    let x = out[p];
+                    let nk = a.not(kb);
+                    let xk = a.ite(x, nk, kb);
+                    let nxk = a.not(xk);
+                    out[p] = a.ite(carry, nxk, xk);
+                    let both = a.and(x, kb);
+                    let one = a.or(x, kb);
+                    let c1 = a.and(carry, one);
+                    carry = a.or(both, c1);
+                }
+                let wide = a.konst(k >> s.widths[f] != 0);
+                let over = a.or(carry, wide);
+                let fine = a.not(over);
+                ok = a.and(ok, fine);
+            }
+        }
+    }
+    (out, ok)
+}
+
+/// The record with every bit false: no route.
+pub fn none<A: Alg>(a: &mut A, s: &Schema) -> Vec<A::T> {
+    (0..s.width).map(|_| a.konst(false)).collect()
+}
+
+fn mux<A: Alg>(a: &mut A, c: A::T, x: &[A::T], y: &[A::T]) -> Vec<A::T> {
+    x.iter().zip(y).map(|(&p, &q)| a.ite(c, p, q)).collect()
+}
+
+/// The offer an edge makes from the sender's record: its first matching case applied.
+pub fn transfer<A: Alg>(a: &mut A, s: &Schema, r: &[A::T], cases: &[Case]) -> Vec<A::T> {
+    let mut out = none(a, s);
+    let mut rest = r[0];
+    for c in cases {
+        let g = guard(a, s, r, &c.guard);
+        let hit = a.and(rest, g);
+        let ng = a.not(g);
+        rest = a.and(rest, ng);
+        if let Some(upds) = &c.action {
+            let (mut rec, ok) = update(a, s, r, upds);
+            let take = a.and(hit, ok);
+            rec[0] = a.konst(true);
+            out = mux(a, take, &rec, &out);
+        }
+    }
+    out
+}
+
+pub fn origin<A: Alg>(a: &mut A, s: &Schema, o: &Origin) -> Vec<A::T> {
+    let empty = none(a, s);
+    let g = guard(a, s, &empty, &o.guard);
+    let mut rec = vec![g];
+    for &v in &o.bits {
+        let x = match v {
+            Val::Const(b) => a.konst(b),
+            Val::Env(v, b) => a.lit(v, b),
+        };
+        rec.push(a.and(g, x));
+    }
+    rec
+}
+
+/// Whether valid record `x` is strictly preferred to valid record `y`.
+pub fn better<A: Alg>(a: &mut A, s: &Schema, x: &[A::T], y: &[A::T]) -> A::T {
+    let (mut res, mut eq) = (a.konst(false), a.konst(true));
+    for &(f, high) in &s.key {
+        let (fx, fy) = (field(s, x, f), field(s, y, f));
+        let (lt, same) = if high { less(a, fy, fx) } else { less(a, fx, fy) };
+        let here = a.and(eq, lt);
+        res = a.or(res, here);
+        eq = a.and(eq, same);
+    }
+    res
+}
+
+/// The best of `offers`, earlier offers winning equal keys.
+pub fn select<A: Alg>(a: &mut A, s: &Schema, offers: &[Vec<A::T>]) -> Vec<A::T> {
+    let mut best = match offers.first() {
+        Some(o) => o.clone(),
+        None => return none(a, s),
+    };
+    for o in &offers[1..] {
+        let b = better(a, s, o, &best);
+        let nv = a.not(best[0]);
+        let win = a.or(nv, b);
+        let take = a.and(o[0], win);
+        best = mux(a, take, o, &best);
+    }
+    best
+}
+
+/// Router `v`'s offers given every router's record.
+pub fn offers<A: Alg>(a: &mut A, net: &Net, v: usize, state: &[Vec<A::T>]) -> Vec<Vec<A::T>> {
+    let (os, es) = net.sources(v);
+    let mut out: Vec<_> = os.into_iter().map(|o| origin(a, &net.schema, o)).collect();
+    for e in es {
+        out.push(transfer(a, &net.schema, &state[e.src], &e.cases));
+    }
+    out
+}
+
+/// Whether router `v`'s record satisfies a conjunction of tests (and is a route).
+pub fn holds<A: Alg>(a: &mut A, s: &Schema, r: &[A::T], tests: &[Test]) -> A::T {
+    let mut all = r[0];
+    for t in tests {
+        let x = test(a, s, r, t);
+        all = a.and(all, x);
+    }
+    all
+}
+
+pub fn eq<A: Alg>(a: &mut A, x: &[A::T], y: &[A::T]) -> A::T {
+    let mut all = a.konst(true);
+    for (&p, &q) in x.iter().zip(y) {
+        let e = a.xnor(p, q);
+        all = a.and(all, e);
+    }
+    all
+}
+
+/// The admitted environments: every `assume` line and, under a budget, at most `k` of the
+/// failure bits false.
+pub fn admitted(bdd: &mut Bdd, net: &Net, budget: Option<usize>) -> Node {
+    let mut h = TRUE;
+    let empty = vec![FALSE; net.schema.width as usize];
+    for g in &net.assume {
+        let x = guard(&mut Bdds(bdd), &net.schema, &empty, g);
+        h = bdd.and(h, x);
+    }
+    if let Some(k) = budget {
+        let b = bdd.at_most_false(&net.fail, k);
+        h = bdd.and(h, b);
+    }
+    h
+}
+
+/// Concrete check of one state: every router holds its best offer (on `routers`), and the
+/// query's DNF holds.
+pub fn stable(net: &Net, env: &[bool], state: &[Vec<bool>], routers: &[usize]) -> bool {
+    let mut a = Conc(env);
+    routers.iter().all(|&v| {
+        let o = offers(&mut a, net, v, state);
+        select(&mut a, &net.schema, &o) == state[v]
+    })
+}
