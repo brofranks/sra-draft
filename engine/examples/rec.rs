@@ -18,6 +18,9 @@ fn main() {
     let net = Net::parse(&std::fs::read_to_string(&args[1]).expect("spec must be readable"));
     let budget = args.get(3).filter(|b| *b != "none").map(|b| b.parse().expect("budget"));
     let plan = Plan::new(&net);
+    // `HYBRID_NEED=all` evaluates every router in the query's cone over every route: the
+    // forward baseline for comparisons.
+    let directed = std::env::var("HYBRID_NEED").map_or(true, |m| m != "all");
     let parse_ms = start.elapsed().as_secs_f64() * 1e3;
     let worse = plan.worse.iter().filter(|&&w| w).count();
     let cut = plan.cut.iter().filter(|&&c| c).count();
@@ -27,27 +30,29 @@ fn main() {
         let kind = if q.no { "no" } else { "some" };
         match args[2].as_str() {
             "project" => {
-                let a = rec::project(&net, &plan, q, budget);
+                let a = rec::project(&net, &plan, q, budget, directed);
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 let (count, hash) = rec::summary(&a.bdd, a.set, net.env);
                 let st = &a.stats;
                 println!(
-                    "{}\t{kind}\tproject\t{}\t{count}\t{}\t{ms:.1}\trelevant={} cut={} guess_bits={} rounds={} join={} peak={}",
+                    "{}\t{kind}\tproject\t{}\t{count}\t{}\t{ms:.1}\trelevant={} live={} goal_nodes={} cut={} guess_bits={} rounds={} join={} peak={} ms={:.1}/{:.1}/{:.1} made={}/{}/{}",
                     q.name,
                     if count > 0.0 { "sat" } else { "unsat" },
                     hash.map_or("-".into(), |h| format!("{h:016x}")),
-                    st.relevant, st.cut, st.guess_bits, st.rounds, st.join, st.peak
+                    st.relevant, st.live, st.goal_nodes, st.cut, st.guess_bits, st.rounds, st.join, st.peak,
+                    st.ms[0], st.ms[1], st.ms[2], st.made[0], st.made[1], st.made[2]
                 );
             }
             "decide" if q.no => println!("{}\t{kind}\tdecide\tskip\t-\t-\t0", q.name),
             "decide" => {
-                let (w, st) = rec::decide(&net, &plan, q, budget);
+                let (w, st) = rec::decide(&net, &plan, q, budget, directed);
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 println!(
-                    "{}\t{kind}\tdecide\t{}\t-\t-\t{ms:.1}\trelevant={} wires={} cnf_vars={} cnf_clauses={} solver_ms={:.1} peak={}",
+                    "{}\t{kind}\tdecide\t{}\t-\t-\t{ms:.1}\trelevant={} live={} goal_nodes={} wires={} cnf_vars={} cnf_clauses={} solver_ms={:.1} peak={} ms={:.1}/{:.1}",
                     q.name,
                     if w.is_some() { "sat" } else { "unsat" },
-                    st.relevant, st.guess_bits, st.sat.vars, st.sat.clauses, st.sat.solver.as_secs_f64() * 1e3, st.peak
+                    st.relevant, st.live, st.goal_nodes, st.guess_bits, st.sat.vars, st.sat.clauses, st.sat.solver.as_secs_f64() * 1e3, st.peak,
+                    st.ms[0], st.ms[1]
                 );
             }
             m => panic!("unknown mode {m}"),

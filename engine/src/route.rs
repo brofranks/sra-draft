@@ -5,9 +5,47 @@
 //! (see [`Schema`]). An invalid record has every bit false, so equality of records is plain
 //! bitwise equality.
 
-use crate::bdd::{Bdd, FALSE, Node, TRUE};
+use crate::bdd::{Bdd, FALSE, Mixed, Node, TRUE};
 use crate::expr::{Expr, Store};
 use crate::net::{Case, Cmp, Guard, Net, Origin, Schema, Test, Upd, Val};
+
+/// Variable level of route bit 0 in predicates over routes. Bit `i` of a route is at
+/// `ROUTE + 2 * i`, and bit `i` of a second route, where a predicate relates two, at
+/// `ROUTE + 2 * i + 1`, so comparisons between the two stay small.
+pub const ROUTE: u32 = 1 << 24;
+
+/// The record whose bits are the predicate variables of block `block` (0 or 1).
+pub fn vars(bdd: &mut Bdd, s: &Schema, block: u32) -> Vec<Node> {
+    (0..s.width).map(|i| bdd.lit(ROUTE + 2 * i + block, true)).collect()
+}
+
+/// The decision nodes of predicate `p`, children before parents.
+pub fn graph(bdd: &Bdd, p: Node) -> Vec<(Node, u32, Node, Node)> {
+    let (mut out, mut seen, mut stack) = (Vec::new(), Mixed::<Node, ()>::default(), vec![(p, false)]);
+    while let Some((f, done)) = stack.pop() {
+        let Some((v, lo, hi)) = bdd.decision(f) else { continue };
+        if done {
+            out.push((f, v, lo, hi));
+        } else if seen.insert(f, ()).is_none() {
+            stack.extend([(f, true), (hi, false), (lo, false)]);
+        }
+    }
+    out
+}
+
+/// Predicate `root` (with decision nodes `g` from [`graph`]) on record `r`: route variables of
+/// either block read bits of `r`, environment variables stay variables. This is preimage
+/// under a record of functions, membership of a computed route, or renaming of a block.
+pub fn apply<A: Alg>(a: &mut A, g: &[(Node, u32, Node, Node)], root: Node, r: &[A::T]) -> A::T {
+    let mut val = Mixed::<Node, A::T>::default();
+    for &(f, v, lo, hi) in g {
+        let x = if v >= ROUTE { r[((v - ROUTE) / 2) as usize] } else { a.env(v) };
+        let [l, h] = [lo, hi].map(|c| if c <= TRUE { a.konst(c == TRUE) } else { val[&c] });
+        let y = a.ite(x, h, l);
+        val.insert(f, y);
+    }
+    if root <= TRUE { a.konst(root == TRUE) } else { val[&root] }
+}
 
 /// A Boolean algebra over environment variables.
 pub trait Alg {
