@@ -25,8 +25,7 @@ def limit():
 def spec(fam, size, comm, odd):
     os.makedirs(SPECS, exist_ok=True)
     path = os.path.join(SPECS, f'{fam}-{size}-{comm}{"-odd" if odd else ""}.spec')
-    if not os.path.exists(path):
-        subprocess.run([PY, os.path.join(HERE, 'rec.py'), fam, str(size), str(comm), path] + (['odd'] if odd else []), check=True)
+    subprocess.run([PY, os.path.join(HERE, 'rec.py'), fam, str(size), str(comm), path] + (['odd'] if odd else []), check=True)
     env = next(int(l.split()[1]) for l in open(path) if l.startswith('env '))
     return path, env
 

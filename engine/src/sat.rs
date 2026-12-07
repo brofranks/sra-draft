@@ -75,40 +75,62 @@ impl Cnf {
         self.env[&root]
     }
 
-    /// Allocates a wire before following its definition, including a reference to itself.
+    /// Allocates a wire for every definition reachable from `expr`, including references to
+    /// itself, then emits their clauses. A worklist replaces recursion, since circuits are
+    /// as deep as the networks they unroll.
     pub fn lit(&mut self, store: &Store, bdd: &mut Bdd, expr: Expr) -> i32 {
         let x = match store.resolve(bdd, expr) {
             Expr::Env(f) => return self.leaf(bdd, f),
             Expr::Wire(x) => x,
         };
-        let id = x.abs();
-        if let Some(&y) = self.wires.get(&id) {
-            return y * x.signum();
-        }
-        let y = self.fresh();
-        self.wires.insert(id, y);
-        match &store.defs[id as usize - 1] {
-            Def::Selection(rhs) => {
-                let r = self.lit(
-                    store,
-                    bdd,
-                    rhs.expect("an exported rank must have a definition"),
-                );
-                if y != r {
-                    self.clauses.extend([vec![-y, r], vec![y, -r]]);
+        let args = |d: &Def| -> Vec<Expr> {
+            match d {
+                Def::Selection(rhs) => vec![rhs.expect("an exported selection must have a definition")],
+                Def::And(args) => args.clone(),
+            }
+        };
+        let mut work = vec![x.abs()];
+        let mut fresh = Vec::new();
+        while let Some(id) = work.pop() {
+            if self.wires.contains_key(&id) {
+                continue;
+            }
+            let y = self.fresh();
+            self.wires.insert(id, y);
+            fresh.push(id);
+            for arg in args(&store.defs[id as usize - 1]) {
+                if let Expr::Wire(c) = store.resolve(bdd, arg) {
+                    work.push(c.abs());
                 }
             }
-            Def::And(args) => {
-                let mut reverse = vec![y];
-                for &arg in args {
-                    let a = self.lit(store, bdd, arg);
-                    self.clauses.push(vec![-y, a]);
-                    reverse.push(-a);
+        }
+        for id in fresh {
+            let y = self.wires[&id];
+            let def = &store.defs[id as usize - 1];
+            let lits: Vec<i32> = args(def)
+                .into_iter()
+                .map(|arg| match store.resolve(bdd, arg) {
+                    Expr::Env(f) => self.leaf(bdd, f),
+                    Expr::Wire(c) => self.wires[&c.abs()] * c.signum(),
+                })
+                .collect();
+            match def {
+                Def::Selection(_) => {
+                    if y != lits[0] {
+                        self.clauses.extend([vec![-y, lits[0]], vec![y, -lits[0]]]);
+                    }
                 }
-                self.clauses.push(reverse);
+                Def::And(_) => {
+                    let mut reverse = vec![y];
+                    for a in lits {
+                        self.clauses.push(vec![-y, a]);
+                        reverse.push(-a);
+                    }
+                    self.clauses.push(reverse);
+                }
             }
         }
-        y * x.signum()
+        self.wires[&x.abs()] * x.signum()
     }
 
     pub fn assert(&mut self, lit: i32) {

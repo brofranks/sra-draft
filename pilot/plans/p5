@@ -1,0 +1,3 @@
+# Gao-Rexford hierarchies at larger sizes, SAT core.
+gr 8 - none decide 512 1024 2048 4096
+gr 32 - none decide 256 1024
