@@ -60,6 +60,16 @@ pub struct Opts {
     /// cases, "the router selects a route with key `k` in this attribute case". Implies
     /// the case split and canonical names.
     pub pin: bool,
+    /// Origins offer nothing outside the admitted environments, so no answer is computed
+    /// for environments the assumptions or the failure budget exclude.
+    pub care: bool,
+    /// A pinned goal is answered only at the keys some reader asked it about: the
+    /// projection of the readers' relations onto the goal's key. The set grows as readers
+    /// arrive, and the goal is answered again when it does.
+    pub need: bool,
+    /// The keys a goal is asked about are widened to every key at least as preferred, the
+    /// set its challengers range over anyway, so the sets take few distinct values.
+    pub wide: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -80,6 +90,8 @@ pub struct Stats {
     pub peak: usize,
     /// Recomputed goals after an answer they read changed, and key blocks split off.
     pub redo: usize,
+    /// Times a goal was asked about more keys.
+    pub grown: usize,
     pub split: usize,
     /// Most cases one candidate was split into.
     pub terms: usize,
@@ -107,6 +119,8 @@ pub struct Ask<'a> {
     index: HashMap<(usize, Node), usize>,
     goals: Vec<(usize, Node)>,
     value: Vec<Node>,
+    /// Per goal, the keys (over block `base`) it is asked about.
+    keys: Vec<Node>,
     readers: Vec<Vec<usize>>,
     dirty: std::collections::VecDeque<usize>,
     queued: HashSet<usize>,
@@ -115,18 +129,28 @@ pub struct Ask<'a> {
     closed: HashMap<Node, bool>,
     renamed: HashMap<(Node, Vec<u32>, Vec<u32>), Node>,
     pulled: HashMap<(Node, u32, Vec<Node>), Node>,
+    widened: HashMap<Node, Node>,
     trace: bool,
     pub stats: Stats,
 }
 
 impl<'a> Ask<'a> {
-    pub fn new(net: &'a Net, plan: &Plan, opts: Opts) -> Self {
+    pub fn new(net: &'a Net, plan: &Plan, opts: Opts, budget: Option<usize>) -> Self {
         let s = &net.schema;
         let mut bdd = Bdd::default();
         let x = route::vars(&mut bdd, s, 0);
         let key = s.key.iter().flat_map(|&(f, _)| (0..s.widths[f]).map(move |i| s.bit(f, i))).collect();
         let out = net.edges.iter().map(|e| route::transfer(&mut Bdds(&mut bdd), s, &x, &e.cases)).collect();
-        let born = net.origins.iter().map(|o| route::origin(&mut Bdds(&mut bdd), s, o)).collect();
+        let h = if opts.care { route::admitted(&mut bdd, net, budget) } else { TRUE };
+        let born = net
+            .origins
+            .iter()
+            .map(|o| {
+                let mut r = route::origin(&mut Bdds(&mut bdd), s, o);
+                r.iter_mut().for_each(|b| *b = bdd.and(*b, h));
+                r
+            })
+            .collect();
         let mut base = 1;
         let guess = (0..net.routers)
             .map(|v| {
@@ -136,7 +160,7 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
-        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), stats: Stats::default() }
     }
 
     /// Predicate `p` with the route of `block` replaced by record `r`.
@@ -213,6 +237,18 @@ impl<'a> Ask<'a> {
             return r;
         }
         let t = Instant::now();
+        // One block moved past no other block of `p` keeps the variable order, so the
+        // nodes are relabeled in place.
+        if let ([a], [b]) = (from, to) {
+            let (a, b) = (*a, *b);
+            let between = |c: u32| c != a && c >= a.min(b) && c <= a.max(b);
+            if !self.bdd.support(p).into_iter().any(|v| v >= ROUTE && between((v - ROUTE) % BLOCKS)) {
+                let r = self.bdd.relabel(p, &|v| if v >= ROUTE && (v - ROUTE) % BLOCKS == a { v - a + b } else { v });
+                self.stats.ms[3] += t.elapsed().as_secs_f64() * 1e3;
+                self.renamed.insert((p, from.to_vec(), to.to_vec()), r);
+                return r;
+            }
+        }
         let g = route::graph(&self.bdd, p);
         let mut a = Bdds(&mut self.bdd);
         let mut val = HashMap::<Node, Node>::new();
@@ -264,16 +300,26 @@ impl<'a> Ask<'a> {
         let used = self.blocks(p);
         let names: Vec<u32> = if self.opts.canon { (self.base..).take(used.len()).collect() } else { used.clone() };
         let p = self.rename(p, &used, &names);
-        let r = self.table(v, p);
+        let r = self.table(v, p, TRUE);
         let r = self.rename(r, &names, &used);
         self.bdd.and(r, rel)
     }
 
     /// The current answer of tabled goal `(v, p)`, answered first when new.
-    fn table(&mut self, v: usize, p: Node) -> Node {
+    fn table(&mut self, v: usize, p: Node, keys: Node) -> Node {
         let g = match self.index.get(&(v, p)) {
             Some(&g) => {
                 self.stats.hits += 1;
+                // A goal asked about more keys is answered again, after the goals being
+                // answered now.
+                let all = self.bdd.or(self.keys[g], keys);
+                if all != self.keys[g] {
+                    self.keys[g] = all;
+                    self.stats.grown += 1;
+                    if self.queued.insert(g) {
+                        self.dirty.push_back(g);
+                    }
+                }
                 g
             }
             None => {
@@ -281,6 +327,7 @@ impl<'a> Ask<'a> {
                 self.index.insert((v, p), g);
                 self.goals.push((v, p));
                 self.value.push(FALSE);
+                self.keys.push(keys);
                 self.readers.push(Vec::new());
                 self.redo(g);
                 g
@@ -301,6 +348,21 @@ impl<'a> Ask<'a> {
             k[i] = self.bdd.lit(ROUTE + BLOCKS * i as u32 + block, true);
         }
         k
+    }
+
+    /// The keys (over block `base`) at least as preferred as some key in `keys`.
+    fn widen(&mut self, keys: Node) -> Node {
+        if let Some(&w) = self.widened.get(&keys) {
+            return w;
+        }
+        let (k, low) = (self.key(self.base), self.key(BLOCKS - 1));
+        let lows = self.rename(keys, &[self.base], &[BLOCKS - 1]);
+        let worse = route::better(&mut Bdds(&mut self.bdd), &self.net.schema, &low, &k);
+        let pairs = self.bdd.diff(lows, worse);
+        let cube = self.cube(BLOCKS - 1, self.key.clone().into_iter());
+        let w = self.bdd.exists(pairs, cube);
+        self.widened.insert(keys, w);
+        w
     }
 
     /// Where `v` selects a route satisfying `p`, from the tabled goals over one key: at a
@@ -326,7 +388,16 @@ impl<'a> Ask<'a> {
         let mut any = FALSE;
         for (case, rel) in terms {
             let goal = self.rename(case, &[block], &[self.base]);
-            let r = self.table(v, goal);
+            let keys = if self.opts.need {
+                let other: Vec<(u32, bool)> = self.bdd.support(rel).into_iter().filter(|&x| x < ROUTE || (x - ROUTE) % BLOCKS != block).map(|x| (x, true)).collect();
+                let other = self.bdd.cube(&other);
+                let keys = self.bdd.exists(rel, other);
+                let keys = self.rename(keys, &[block], &[self.base]);
+                if self.opts.wide { self.widen(keys) } else { keys }
+            } else {
+                TRUE
+            };
+            let r = self.table(v, goal, keys);
             let r = self.rename(r, &[self.base], &[block]);
             let t = Instant::now();
             let r = self.bdd.and(r, rel);
@@ -440,12 +511,14 @@ impl<'a> Ask<'a> {
             let e = a.xnor(self.x[i], k[i]);
             same = a.and(same, e);
         }
-        let cand = if pin { p } else { a.and(p, same) };
+        // The keys this goal is asked about restrict its candidates and their challengers.
+        let asked = if pin { self.keys[*self.stack.last().unwrap()] } else { TRUE };
+        let cand = if pin { a.and(p, asked) } else { a.and(p, same) };
         let above = route::better(&mut a, s, &self.x, &k);
-        let gt = a.and(self.x[0], above);
+        let gt = a.all([self.x[0], above, asked]);
         let below = route::better(&mut a, s, &k, &self.x);
         let nb = a.not(below);
-        let ge = a.and(self.x[0], nb);
+        let ge = a.all([self.x[0], nb, asked]);
         let t = Instant::now();
         let sub = self.stats.ms[0];
         let terms = if self.opts.split && !pin { self.split(p, same, &k) } else { vec![(cand, TRUE)] };

@@ -193,6 +193,25 @@ impl Bdd {
     }
 
     /// The literal `v` or `!v`.
+    /// `f` with every variable `v` renamed to `map(v)`, for a renaming that keeps the order
+    /// of the variables of `f`.
+    pub fn relabel(&mut self, f: Node, map: &dyn Fn(u32) -> u32) -> Node {
+        fn go(bdd: &mut Bdd, f: Node, map: &dyn Fn(u32) -> u32, memo: &mut Mixed<Node, Node>) -> Node {
+            if f <= TRUE {
+                return f;
+            }
+            if let Some(&n) = memo.get(&f) {
+                return n;
+            }
+            let (v, lo, hi) = bdd.nodes[f as usize];
+            let (l, h) = (go(bdd, lo, map, memo), go(bdd, hi, map, memo));
+            let n = bdd.mk(map(v), l, h);
+            memo.insert(f, n);
+            n
+        }
+        go(self, f, map, &mut Mixed::default())
+    }
+
     pub fn lit(&mut self, v: u32, positive: bool) -> Node {
         if positive { self.mk(v, FALSE, TRUE) } else { self.mk(v, TRUE, FALSE) }
     }
