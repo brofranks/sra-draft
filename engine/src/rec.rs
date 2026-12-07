@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
 use crate::expr::{Expr, Store};
-use crate::net::{Net, Query};
+use crate::net::{Net, Query, Test, Upd};
 use crate::route::{self, Alg, Bdds, Conc, Exprs};
 use crate::sat::{Cnf, SatTime};
 
@@ -146,6 +146,18 @@ impl Plan {
                 break;
             }
         }
+        // A router of a group that can lack a stable state, feeding another group, is also
+        // guessed: downstream functions then read its guess instead of every guess upstream,
+        // which keeps elimination local along chains of such groups.
+        let mut group = vec![usize::MAX; n];
+        for (k, comp) in sccs(&adj, &all).iter().enumerate() {
+            comp.iter().for_each(|&v| group[v] = k);
+        }
+        for e in &net.edges {
+            if unsure[e.src] && group[e.src] != group[e.dst] {
+                cut[e.src] = true;
+            }
+        }
         Plan { worse, cut, unsure }
     }
 
@@ -170,6 +182,75 @@ impl Plan {
         need
     }
 
+    /// Per router, the record bits the query depends on: what its atoms test, then for
+    /// every offer the bits selection reads (valid bit and key fields) and what each edge's
+    /// guards, additions, and copied bits need from the sender, to a fixpoint. Routers that
+    /// can lack a stable state need their valid and key bits.
+    ///
+    /// The other bits are exact to drop: a bit no guard, key, query, or addition reads is
+    /// only ever copied or set to a constant, so any assignment of the needed bits that
+    /// satisfies their equations extends to a whole stable state.
+    pub fn needed(&self, net: &Net, q: &Query, need: &[bool]) -> Vec<Vec<bool>> {
+        let s = &net.schema;
+        let w = s.width as usize;
+        let field = |f: usize| s.offs[f] as usize..(s.offs[f] + s.widths[f]) as usize;
+        let tested = |t: &Test, out: &mut Vec<bool>| match *t {
+            Test::Env(..) => {}
+            Test::Bit(f, i, _) => out[s.bit(f, i)] = true,
+            Test::Cmp(f, ..) => field(f).for_each(|b| out[b] = true),
+        };
+        let mut select = vec![false; w];
+        select[0] = true;
+        s.key.iter().for_each(|&(f, _)| field(f).for_each(|b| select[b] = true));
+        let mut n = vec![vec![false; w]; net.routers];
+        for at in q.dnf.iter().flatten() {
+            n[at.router][0] = true;
+            at.tests.iter().for_each(|t| tested(t, &mut n[at.router]));
+        }
+        for v in 0..net.routers {
+            if self.unsure[v] {
+                n[v].iter_mut().zip(&select).for_each(|(x, &y)| *x |= y);
+            }
+        }
+        loop {
+            let mut changed = false;
+            for e in &net.edges {
+                if !need[e.dst] || !n[e.dst].iter().any(|&b| b) {
+                    continue;
+                }
+                let out: Vec<bool> = n[e.dst].iter().zip(&select).map(|(&x, &y)| x || y).collect();
+                let mut want = vec![false; w];
+                want[0] = true;
+                for c in &e.cases {
+                    c.guard.iter().flatten().for_each(|t| tested(t, &mut want));
+                    let Some(upds) = &c.action else { continue };
+                    let mut set = vec![false; w];
+                    for u in upds {
+                        match *u {
+                            Upd::Set(f, _) => field(f).for_each(|b| set[b] = true),
+                            Upd::Bit(f, i, _) => set[s.bit(f, i)] = true,
+                            Upd::Add(f, _) => field(f).for_each(|b| want[b] = true),
+                        }
+                    }
+                    for b in 1..w {
+                        if out[b] && !set[b] {
+                            want[b] = true;
+                        }
+                    }
+                }
+                for b in 0..w {
+                    if want[b] && !n[e.src][b] {
+                        n[e.src][b] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return n;
+            }
+        }
+    }
+
     /// The groups of relevant routers, sources first, with cut routers' records treated as
     /// inputs when `cuts` is set.
     fn groups(&self, net: &Net, need: &[bool], cuts: bool) -> Vec<Vec<usize>> {
@@ -183,6 +264,29 @@ impl Plan {
         comps.reverse();
         comps
     }
+}
+
+/// Router `v`'s best offer restricted to the bits in `n` (the rest false), where offers are
+/// first cut down to what selection and `n` read.
+fn chosen<A: Alg>(a: &mut A, net: &Net, v: usize, state: &[Vec<A::T>], n: &[Vec<bool>], sel: &[bool]) -> Vec<A::T> {
+    let f = a.konst(false);
+    let o: Vec<Vec<A::T>> = route::offers(a, net, v, state)
+        .into_iter()
+        .map(|r| r.into_iter().enumerate().map(|(b, x)| if n[v][b] || sel[b] { x } else { f }).collect())
+        .collect();
+    let best = route::select(a, &net.schema, &o);
+    best.into_iter().enumerate().map(|(b, x)| if n[v][b] { x } else { f }).collect()
+}
+
+/// The bits selection reads: the valid bit and every key field.
+fn selection_bits(net: &Net) -> Vec<bool> {
+    let s = &net.schema;
+    let mut sel = vec![false; s.width as usize];
+    sel[0] = true;
+    for &(f, _) in &s.key {
+        (s.offs[f]..s.offs[f] + s.widths[f]).for_each(|b| sel[b as usize] = true);
+    }
+    sel
 }
 
 fn cyclic(net: &Net, comp: &[usize]) -> bool {
@@ -231,21 +335,22 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> Answ
     let need = plan.relevant(net, q);
     let mut bdd = Bdd::default();
     let mut stats = Stats { relevant: need.iter().filter(|&&b| b).count(), ..Stats::default() };
+    let n = plan.needed(net, q, &need);
+    let sel = selection_bits(net);
     let guessed: Vec<usize> = (0..net.routers).filter(|&v| need[v] && plan.cut[v]).collect();
-    let mut owner = Vec::new();
     let mut state: Vec<Vec<Node>> = vec![Vec::new(); net.routers];
+    // Guess variables interleave by bit position across routers, so relations between
+    // the same field of different routers (equality, addition) stay small.
+    let g = guessed.len() as u32;
     for (k, &c) in guessed.iter().enumerate() {
-        let base = net.env + k as u32 * width;
-        state[c] = (0..width).map(|i| bdd.lit(base + i, true)).collect();
-        owner.push(c);
+        state[c] = (0..width).map(|i| if n[c][i as usize] { bdd.lit(net.env + i * g + k as u32, true) } else { FALSE }).collect();
+        stats.guess_bits += n[c].iter().filter(|&&b| b).count();
     }
     stats.cut = guessed.len();
-    stats.guess_bits = guessed.len() * width as usize;
     for comp in plan.groups(net, &need, true) {
         let mut a = Bdds(&mut bdd);
         if !cyclic(net, &comp) {
-            let o = route::offers(&mut a, net, comp[0], &state);
-            state[comp[0]] = route::select(&mut a, s, &o);
+            state[comp[0]] = chosen(&mut a, net, comp[0], &state, &n, &sel);
             continue;
         }
         for &v in &comp {
@@ -258,10 +363,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> Answ
             assert!(round <= cap, "no fixpoint after {cap} rounds in a worsening group");
             let next: Vec<Vec<Node>> = comp
                 .iter()
-                .map(|&v| {
-                    let o = route::offers(&mut a, net, v, &state);
-                    route::select(&mut a, s, &o)
-                })
+                .map(|&v| chosen(&mut a, net, v, &state, &n, &sel))
                 .collect();
             let same = comp.iter().zip(&next).all(|(&v, r)| state[v] == *r);
             for (&v, r) in comp.iter().zip(next) {
@@ -276,18 +378,18 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> Answ
     let mut factors = Vec::new();
     for &c in &guessed {
         let mut a = Bdds(&mut bdd);
-        let o = route::offers(&mut a, net, c, &state);
-        let best = route::select(&mut a, s, &o);
+        let best = chosen(&mut a, net, c, &state, &n, &sel);
         factors.push(route::eq(&mut a, &state[c], &best));
     }
     let qf = query(&mut Bdds(&mut bdd), net, q, &state);
     let late: Vec<bool> = {
         let sup = bdd.support(qf);
-        (0..guessed.len()).map(|k| sup.iter().any(|&x| x >= net.env && (x - net.env) / width == k as u32)).collect()
+        (0..guessed.len()).map(|k| sup.iter().any(|&x| x >= net.env && (x - net.env) % g == k as u32)).collect()
     };
     factors.push(qf);
     let routers_of = |bdd: &Bdd, f: Node| -> Vec<usize> {
-        let mut r: Vec<usize> = bdd.support(f).into_iter().filter(|&x| x >= net.env).map(|x| ((x - net.env) / width) as usize).collect();
+        let mut r: Vec<usize> = bdd.support(f).into_iter().filter(|&x| x >= net.env).map(|x| ((x - net.env) % g) as usize).collect();
+        r.sort_unstable();
         r.dedup();
         r
     };
@@ -315,8 +417,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> Answ
         for &(&g, _) in &mine {
             f = bdd.and(f, g);
         }
-        let base = net.env + k as u32 * width;
-        let cube = bdd.cube(&(0..width).map(|i| (base + i, true)).collect::<Vec<_>>());
+        let cube = bdd.cube(&(0..width).map(|i| (net.env + i * g + k as u32, true)).collect::<Vec<_>>());
         let e = bdd.exists(f, cube);
         factors = rest.into_iter().map(|(&g, _)| g).collect();
         factors.push(e);
@@ -328,7 +429,6 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> Answ
     }
     let set = if q.no { bdd.diff(h, r) } else { r };
     stats.peak = bdd.peak;
-    let _ = owner;
     Answer { set, bdd, stats }
 }
 
@@ -365,27 +465,29 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> (Opti
     let mut bdd = Bdd::default();
     let mut store = Store::default();
     let mut stats = Stats { relevant: need.iter().filter(|&&b| b).count(), ..Stats::default() };
+    let n = plan.needed(net, q, &need);
+    let sel = selection_bits(net);
     let mut state: Vec<Vec<Expr>> = vec![Vec::new(); net.routers];
     let start = Instant::now();
     for comp in plan.groups(net, &need, false) {
         let mut a = Exprs { bdd: &mut bdd, store: &mut store };
         if !cyclic(net, &comp) {
-            let o = route::offers(&mut a, net, comp[0], &state);
-            state[comp[0]] = route::select(&mut a, s, &o);
+            state[comp[0]] = chosen(&mut a, net, comp[0], &state, &n, &sel);
             continue;
         }
         let mut ids = Vec::new();
         for &v in &comp {
-            let w: Vec<i32> = (0..s.width).map(|_| a.store.reserve()).collect();
-            state[v] = w.iter().map(|&id| Expr::Wire(id)).collect();
+            let w: Vec<Option<i32>> = (0..s.width as usize).map(|b| n[v][b].then(|| a.store.reserve())).collect();
+            state[v] = w.iter().map(|id| id.map_or(Expr::Env(FALSE), Expr::Wire)).collect();
+            stats.guess_bits += w.iter().flatten().count();
             ids.push(w);
         }
-        stats.guess_bits += comp.len() * s.width as usize;
         for (&v, w) in comp.iter().zip(&ids) {
-            let o = route::offers(&mut a, net, v, &state);
-            let best = route::select(&mut a, s, &o);
-            for (&id, &b) in w.iter().zip(&best) {
-                a.store.define(id, b);
+            let best = chosen(&mut a, net, v, &state, &n, &sel);
+            for (id, &b) in w.iter().zip(&best) {
+                if let Some(id) = id {
+                    a.store.define(*id, b);
+                }
             }
         }
     }
@@ -416,6 +518,25 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> (Opti
                 Expr::Wire(x) => cnf.value(x, &model),
             })
             .collect();
+    }
+    // Complete the bits the query does not depend on: they only copy or set constants
+    // along the selected offers, so iterating from the witness settles them.
+    let mut conc = Conc(&env);
+    for _ in 0..2 * net.routers + 2 {
+        let next: Vec<Vec<bool>> = (0..net.routers)
+            .map(|v| {
+                if !need[v] {
+                    return full[v].clone();
+                }
+                let o = route::offers(&mut conc, net, v, &full);
+                let best = route::select(&mut conc, s, &o);
+                best.iter().enumerate().map(|(b, &x)| if n[v][b] { full[v][b] } else { x }).collect()
+            })
+            .collect();
+        if next == full {
+            break;
+        }
+        full = next;
     }
     assert!(bdd.eval(h, |x| env[x as usize]), "the witness environment must be admitted");
     assert!(route::stable(net, &env, &full, &routers), "the witness state must be stable");

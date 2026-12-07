@@ -23,6 +23,7 @@ import sys
 
 class Out:
     def __init__(self):
+        self.lenw = 4
         self.env = 0; self.lines = []; self.routers = 0; self.fail = []
 
     def bit(self, fail=False):
@@ -52,7 +53,7 @@ def actor(o, r, comm, lenbits=0, seen=None, seenw=1):
     av = o.bit(True)
     cb = o.bits(comm)
     lb = o.bits(lenbits)
-    fields = f'lp=100 len={blist(lb, 4)} comm={blist(cb, comm)}'
+    fields = f'lp=100 len={blist(lb, o.lenw)} comm={blist(cb, comm)}'
     if seen is not None:
         fields += f' seen={blist(seen, seenw)}'
     o.add(f'origin {r} e{av} : {fields}')
@@ -138,8 +139,9 @@ def bad(o, d):
 
 
 def gadgets(o, n, comm, odd, chained):
+    o.lenw = 8
     seenw = 3
-    o.head = (f'fields lp:8 len:4 comm:{comm} seen:{seenw}', 'key -lp +len')
+    o.head = (f'fields lp:8 len:8 comm:{comm} seen:{seenw}', 'key -lp +len')
     pairs = []
     d = o.router()
     actor(o, d, comm, 0, [], seenw)
@@ -152,7 +154,6 @@ def gadgets(o, n, comm, odd, chained):
         if chained and i + 1 < n:
             nd = o.router()
             o.add(f'edge {b} {nd}')
-            o.add('case len>=12 : drop')
             o.add('case true : lp=100 len+=1 seen=0')
             d = nd
     if odd:
