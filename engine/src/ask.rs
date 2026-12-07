@@ -92,7 +92,7 @@ pub struct Ask<'a> {
     /// Per edge, the offer made from the route in block 0.
     out: Vec<Vec<Node>>,
     born: Vec<Vec<Node>>,
-    /// Per cut router, its residual record; and the ones a goal has read.
+    /// Per cut router, its residual record; and the cut routers.
     guess: Vec<Option<Vec<Node>>>,
     read: Vec<usize>,
     /// The first block free for keys.
@@ -220,9 +220,6 @@ impl<'a> Ask<'a> {
         }
         self.stats.asks += 1;
         if let Some(g) = self.guess[v].clone() {
-            if !self.read.contains(&v) {
-                self.read.push(v);
-            }
             return self.subst(p, 0, &g);
         }
         // `p` implies its projection `rel` onto environment and parameters. A key block is
@@ -460,12 +457,11 @@ impl Ask<'_> {
             }
             any = self.bdd.or(any, all);
         }
-        // Each residual record read so far must be its router's selected route, which may
-        // read further residual records.
-        let mut done = 0;
-        while done < self.read.len() {
-            let c = self.read[done];
-            done += 1;
+        // Every residual record must be its router's selected route, whether or not the
+        // query reads it: an environment in which some part of the network has no stable
+        // state has no stable state at all.
+        self.read = (0..self.net.routers).filter(|&v| self.guess[v].is_some()).collect();
+        for c in self.read.clone() {
             let g = self.guess[c].clone().unwrap();
             let mut a = Bdds(&mut self.bdd);
             let eq = route::eq(&mut a, &self.x, &g);
