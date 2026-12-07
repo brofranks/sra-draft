@@ -32,7 +32,7 @@ use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
 use crate::net::{Net, Query};
-use crate::rec::Plan;
+use crate::rec::{self, Plan};
 use crate::route::{self, Alg, BLOCKS, Bdds, ROUTE};
 
 /// Optional steps, each off in the literal algorithm.
@@ -74,6 +74,10 @@ pub struct Opts {
     /// "above `k`", and ties are decided by the earlier offers' exact-key relations,
     /// in place of two comparisons per offer. For pinned goals.
     pub sum: bool,
+    /// Joint weakest precondition, the comparison for goals: the query is one predicate
+    /// over the routes of the routers it reads, and each router's route is replaced by its
+    /// selection function over its offers. Every cycle is cut, worsening or not.
+    pub joint: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -99,6 +103,12 @@ pub struct Stats {
     pub split: usize,
     /// Most cases one candidate was split into.
     pub terms: usize,
+    /// Most keys one goal was asked about and their total over goals; largest answer of one
+    /// goal in decision nodes and the total over goals.
+    pub asked: f64,
+    pub asked_sum: f64,
+    pub answer: usize,
+    pub answer_sum: usize,
     /// Milliseconds in preimages, in key elimination, in the final join, in renaming, in
     /// splitting, and in combining offers.
     pub ms: [f64; 6],
@@ -157,10 +167,27 @@ impl<'a> Ask<'a> {
                 r
             })
             .collect();
+        let mut cut = plan.cut.clone();
+        if opts.joint {
+            // Substitution needs an order, so a router of every remaining cycle is cut.
+            let mut adj = vec![Vec::new(); net.routers];
+            net.edges.iter().for_each(|e| adj[e.src].push(e.dst));
+            loop {
+                let alive: Vec<bool> = cut.iter().map(|c| !c).collect();
+                let comps: Vec<Vec<usize>> = rec::sccs(&adj, &alive).into_iter().filter(|c| c.len() > 1).collect();
+                if comps.is_empty() {
+                    break;
+                }
+                for comp in comps {
+                    let degree = |v: usize| adj[v].iter().filter(|w| comp.contains(w)).count() * net.into[v].iter().filter(|&&k| comp.contains(&net.edges[k].src)).count();
+                    cut[comp.iter().copied().max_by_key(|&v| (degree(v), std::cmp::Reverse(v))).unwrap()] = true;
+                }
+            }
+        }
         let mut base = 1;
         let guess = (0..net.routers)
             .map(|v| {
-                plan.cut[v].then(|| {
+                cut[v].then(|| {
                     base += 1;
                     route::vars(&mut bdd, s, base - 1)
                 })
@@ -643,11 +670,92 @@ impl<'a> Ask<'a> {
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
         self.stats.peak = self.bdd.peak;
+        let all = (self.key.len() as f64).exp2();
+        for g in 0..self.goals.len() {
+            let k = self.bdd.density(self.keys[g]) * all;
+            let n = route::graph(&self.bdd, self.value[g]).len();
+            self.stats.asked = self.stats.asked.max(k);
+            self.stats.asked_sum += k;
+            self.stats.answer = self.stats.answer.max(n);
+            self.stats.answer_sum += n;
+        }
         if q.no { self.bdd.diff(h, r) } else { r }
     }
 }
 
 impl Ask<'_> {
+    /// The admitted environments with a stable state satisfying `q`, by joint weakest
+    /// precondition: the query as one predicate over route blocks, one per router it reads,
+    /// and the selection equation of every cut router; routers are replaced by their
+    /// selection functions, sinks first, until only environment and residual blocks remain.
+    pub fn joint(&mut self, q: &Query, budget: Option<usize>) -> Node {
+        let n = self.net.routers;
+        let mut at: Vec<Option<u32>> = vec![None; n];
+        let mut b = 0;
+        for v in 0..n {
+            if self.guess[v].is_some() {
+                b += 1;
+                at[v] = Some(b);
+            }
+        }
+        let mut free: Vec<u32> = (self.base..BLOCKS - 2).rev().collect();
+        fn place(at: &mut [Option<u32>], free: &mut Vec<u32>, v: usize) -> u32 {
+            *at[v].get_or_insert_with(|| free.pop().expect("a free route block"))
+        }
+        let s = &self.net.schema;
+        let mut p = FALSE;
+        for term in &q.dnf {
+            let mut all = TRUE;
+            for a in term {
+                let x = route::vars(&mut self.bdd, s, place(&mut at, &mut free, a.router));
+                let h = route::holds(&mut Bdds(&mut self.bdd), s, &x, &a.tests);
+                let h = if a.holds { h } else { self.bdd.not(h) };
+                all = self.bdd.and(all, h);
+            }
+            p = self.bdd.or(p, all);
+        }
+        let sel = |me: &mut Self, at: &mut [Option<u32>], free: &mut Vec<u32>, v: usize| {
+            let mut offers: Vec<Vec<Node>> = me.net.born[v].iter().map(|&o| me.born[o].clone()).collect();
+            for &k in &me.net.into[v] {
+                let e = &me.net.edges[k];
+                let x = route::vars(&mut me.bdd, &me.net.schema, place(at, free, e.src));
+                offers.push(route::transfer(&mut Bdds(&mut me.bdd), &me.net.schema, &x, &e.cases));
+            }
+            route::select(&mut Bdds(&mut me.bdd), &me.net.schema, &offers)
+        };
+        let cuts: Vec<usize> = (0..n).filter(|&v| self.guess[v].is_some()).collect();
+        for &c in &cuts {
+            let r = sel(self, &mut at, &mut free, c);
+            let g = self.guess[c].clone().unwrap();
+            let e = route::eq(&mut Bdds(&mut self.bdd), &g, &r);
+            p = self.bdd.and(p, e);
+        }
+        let mut adj = vec![Vec::new(); n];
+        self.net.edges.iter().for_each(|e| adj[e.src].push(e.dst));
+        let alive: Vec<bool> = self.guess.iter().map(|g| g.is_none()).collect();
+        for v in rec::sccs(&adj, &alive).into_iter().flatten() {
+            let Some(block) = at[v] else { continue };
+            let r = sel(self, &mut at, &mut free, v);
+            p = self.subst(p, block, &r);
+            at[v] = None;
+            free.push(block);
+            self.stats.goals += 1;
+            self.stats.live = self.stats.live.max(at.iter().filter(|a| a.is_some()).count());
+            self.stats.pred = self.stats.pred.max(route::graph(&self.bdd, p).len());
+        }
+        let t = Instant::now();
+        for &c in &cuts {
+            let gs = self.cube(at[c].unwrap(), 0..s.width as usize);
+            p = self.bdd.exists(p, gs);
+        }
+        let h = route::admitted(&mut self.bdd, self.net, budget);
+        let r = self.bdd.and(p, h);
+        self.stats.ms[2] += t.elapsed().as_secs_f64() * 1e3;
+        self.stats.cut = cuts.len();
+        self.stats.peak = self.bdd.peak;
+        if q.no { self.bdd.diff(h, r) } else { r }
+    }
+
     /// The query over the current answers, joined with the selection equation of every
     /// residual record read.
     fn join(&mut self, q: &Query) -> Node {

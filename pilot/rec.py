@@ -17,6 +17,7 @@ community bits, and, where stated, symbolic path-length or membership bits):
   backup N   A primary route and an N-router backup branch with symbolic communities.
   gr N       A Gao-Rexford AS hierarchy (see `gr`); `odd` adds peer-preferring ASes.
   ft K       A BGP fat-tree with symbolic link failures (see `ft`); `fixed` keeps links up.
+  syn N      `rec.py syn N COMM OUT KIND W`: synthetic growth families (see `syn`).
 With `odd`, apart and chain add a three-router BAD GADGET whose flip depends on a community,
 so some environments have no stable state.
 """
@@ -348,6 +349,67 @@ def ft(o, k, comm, fixed=False):
     o.add(f'query local some {tor[0][-1]}{{len<3}} !{far}{{}}')
 
 
+def syn(o, n, comm, kind, w):
+    """Synthetic families that isolate one source of growth, over a key of two W-bit fields
+    (local preference, then path length). Every advertisement has a symbolic availability
+    bit, two symbolic low bits of preference and of length, and COMM symbolic communities.
+      id, inc, reset  A line of N routers, each with its own advertisement competing with the
+                      route from its predecessor; edges keep the route (id), lengthen it (inc,
+                      routes overflowing W bits are dropped), or set preference to the top
+                      value when community 0 is set and lengthen it (reset).
+      diamond         N stages s -> a, b -> s'; via a the length grows by one, via b by two
+                      unless community 0 is set, so the two paths reconverge correlated.
+      fanin           N advertisements into one router.
+      corr            fanin whose advertisements share preference and community bits in
+                      pairs, so offers are correlated."""
+    o.lenw = w
+    o.head = (f'fields lp:{w} len:{w} comm:{comm}', 'key -lp +len')
+    low = min(w, 2)
+
+    def ad(r, shared=None):
+        av = o.bit(True)
+        lp, cb = shared or (o.bits(low), o.bits(comm))
+        o.add(f'origin {r} e{av} : lp={blist(lp, w)} len={blist(o.bits(low), w)} comm={blist(cb, comm)}')
+        return lp, cb
+
+    def edge(u, v, rules):
+        o.add(f'edge {u} {v}')
+        for r in rules:
+            o.add(r)
+
+    if kind in ('id', 'inc', 'reset'):
+        rs = [o.router() for _ in range(n)]
+        rule = {'id': ['case true :'], 'inc': ['case true : len+=1'],
+                'reset': [f'case comm.0 : lp={2**w - 1} len+=1', 'case true : len+=1']}[kind]
+        for i, r in enumerate(rs):
+            ad(r)
+            if i:
+                edge(rs[i - 1], r, rule)
+        last = rs[-1]
+    elif kind == 'diamond':
+        s = o.router()
+        ad(s)
+        for _ in range(n):
+            a, b, t = o.router(), o.router(), o.router()
+            edge(s, a, ['case true : len+=1'])
+            edge(s, b, ['case true : len+=1'])
+            edge(a, t, ['case true :'])
+            edge(b, t, ['case comm.0 :', 'case true : len+=1'])
+            s = t
+        last = s
+    else:
+        last = o.router()
+        prev = None
+        for i in range(n):
+            r = o.router()
+            prev = ad(r, prev if kind == 'corr' and i % 2 else None)
+            edge(r, last, ['case true : len+=1'])
+    o.add(f'query top some {last}{{lp>={2**w - 1}}}')
+    o.add(f'query long some {last}{{len>={min(n, 2**w - 1)}}}')
+    o.add(f'query tagged some {last}{{comm.0}}')
+    o.add(f'query none no {last}{{}}')
+
+
 def main():
     fam, size, comm, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
     odd = 'odd' in sys.argv[5:]
@@ -360,9 +422,10 @@ def main():
     elif fam == 'backup': backup(o, size, comm)
     elif fam == 'gr': gr(o, size, comm, odd)
     elif fam == 'ft': ft(o, size, comm, 'fixed' in sys.argv[5:])
+    elif fam == 'syn': syn(o, size, comm, sys.argv[5], int(sys.argv[6]))
     else: raise SystemExit(f'unknown family {fam}')
     with open(out, 'w') as f:
-        f.write(f'# {" ".join(sys.argv[1:4])}{" odd" if odd else ""}\n')
+        f.write(f'# {" ".join(sys.argv[1:4] + sys.argv[5:])}\n')
         f.write(f'env {o.env}\n{o.head[0]}\n{o.head[1]}\nrouters {o.routers}\n')
         if o.fail:
             f.write('fail ' + ' '.join(f'e{b}' for b in o.fail) + '\n')

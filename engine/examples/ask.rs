@@ -1,7 +1,7 @@
 //! `ask SPEC [none|BUDGET] [QUERY]`: answers a record spec's queries backward.
 //!
 //! One line per query: name, kind, `ask`, answer, environment count and FNV-1a hash,
-//! milliseconds, and statistics. `HYBRID_ASK` lists optional steps (`up`, `lazy`, `factor`, `canon`, `split`, `pin`, `care`, `need`, `wide`, `sum`), and
+//! milliseconds, and statistics. `HYBRID_ASK` lists optional steps (`up`, `lazy`, `factor`, `canon`, `split`, `pin`, `care`, `need`, `wide`, `sum`, `joint`), and
 //! `HYBRID_CHECK=1` compares every answer set with the forward record engine.
 
 use std::time::Instant;
@@ -20,7 +20,7 @@ fn run() {
     let budget = args.get(2).filter(|b| *b != "none").map(|b| b.parse().expect("budget"));
     let plan = Plan::new(&net);
     let flags = std::env::var("HYBRID_ASK").unwrap_or_default();
-    let opts = Opts { up: flags.contains("up"), lazy: flags.contains("lazy"), factor: flags.contains("factor"), canon: flags.contains("canon"), split: flags.contains("split"), pin: flags.contains("pin"), care: flags.contains("care"), need: flags.contains("need"), wide: flags.contains("wide"), sum: flags.contains("sum") };
+    let opts = Opts { up: flags.contains("up"), lazy: flags.contains("lazy"), factor: flags.contains("factor"), canon: flags.contains("canon"), split: flags.contains("split"), pin: flags.contains("pin"), care: flags.contains("care"), need: flags.contains("need"), wide: flags.contains("wide"), sum: flags.contains("sum"), joint: flags.contains("joint") };
     let check = std::env::var("HYBRID_CHECK").is_ok();
     let cut = plan.cut.iter().filter(|&&c| c).count();
     println!("# ask routers={} edges={} cut={cut} width={} env={} opts={flags}", net.routers, net.edges.len(), net.schema.width, net.env);
@@ -28,7 +28,7 @@ fn run() {
     for q in net.queries.iter().filter(|q| args.get(3).is_none_or(|n| *n == q.name)) {
         let t = Instant::now();
         let mut a = Ask::new(&net, &plan, opts, budget);
-        let set = a.query(q, budget);
+        let set = if opts.joint { a.joint(q, budget) } else { a.query(q, budget) };
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let (count, hash) = rec::summary(&a.bdd, set, net.env);
         let st = a.stats.clone();
@@ -47,12 +47,12 @@ fn run() {
             String::new()
         };
         println!(
-            "{}\t{}\task\t{}\t{count}\t{}\t{ms:.1}\tasks={} hits={} goals={} up={} keys={} live={} depth={} pred={} redo={} grown={} split={} terms={} cut={} peak={} ms={:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}{verdict}",
+            "{}\t{}\task\t{}\t{count}\t{}\t{ms:.1}\tasks={} hits={} goals={} up={} keys={} live={} depth={} pred={} redo={} grown={} split={} terms={} cut={} peak={} asked={:.0}/{:.1} answer={}/{:.0} ms={:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}{verdict}",
             q.name,
             if q.no { "no" } else { "some" },
             if count > 0.0 { "sat" } else { "unsat" },
             hash.map_or("-".into(), |h| format!("{h:016x}")),
-            st.asks, st.hits, st.goals, st.up, st.keys, st.live, st.depth, st.pred, st.redo, st.grown, st.split, st.terms, st.cut, st.peak, st.ms[0], st.ms[1], st.ms[2], st.ms[3], st.ms[4], st.ms[5]
+            st.asks, st.hits, st.goals, st.up, st.keys, st.live, st.depth, st.pred, st.redo, st.grown, st.split, st.terms, st.cut, st.peak, st.asked, st.asked_sum / st.goals.max(1) as f64, st.answer, st.answer_sum as f64 / st.goals.max(1) as f64, st.ms[0], st.ms[1], st.ms[2], st.ms[3], st.ms[4], st.ms[5]
         );
     }
     if bad {

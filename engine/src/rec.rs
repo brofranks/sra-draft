@@ -29,7 +29,7 @@ use crate::route::{self, Alg, BLOCKS, Bdds, Conc, Exprs, ROUTE};
 use crate::sat::{Cnf, SatTime};
 
 /// The strongly connected components of `adj` restricted to `alive`, sinks first.
-fn sccs(adj: &[Vec<usize>], alive: &[bool]) -> Vec<Vec<usize>> {
+pub fn sccs(adj: &[Vec<usize>], alive: &[bool]) -> Vec<Vec<usize>> {
     const NONE: usize = usize::MAX;
     let n = adj.len();
     let (mut index, mut low, mut on) = (vec![NONE; n], vec![0; n], vec![false; n]);
