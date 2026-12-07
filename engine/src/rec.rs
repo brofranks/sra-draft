@@ -401,10 +401,20 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, directed: bool) -
 
 /// Router `v`'s best offer inside its goal, restricted to the bits in `keep` (the rest
 /// false), where offers are first cut down to what selection, the goal, and `keep` read.
-fn chosen<A: Alg>(a: &mut A, net: &Net, goals: &Goals, v: usize, state: &[Vec<A::T>], keep: &[bool], sel: &[bool]) -> Vec<A::T> {
+///
+/// Origins are restricted to the environments in `care`. Every other offer needs its
+/// sender's route, so records are exact inside `care` and no route outside it.
+#[allow(clippy::too_many_arguments)]
+fn chosen<A: Alg>(a: &mut A, net: &Net, goals: &Goals, v: usize, state: &[Vec<A::T>], keep: &[bool], sel: &[bool], care: A::T) -> Vec<A::T> {
     let s = &net.schema;
     let f = a.konst(false);
-    let mut o: Vec<Vec<A::T>> = net.born[v].iter().map(|&k| route::origin(a, s, &net.origins[k])).collect();
+    let mut o: Vec<Vec<A::T>> = net.born[v]
+        .iter()
+        .map(|&k| {
+            let r = route::origin(a, s, &net.origins[k]);
+            r.into_iter().map(|x| a.and(x, care)).collect()
+        })
+        .collect();
     for &k in net.into[v].iter().filter(|&&k| goals.live[k]) {
         let e = &net.edges[k];
         o.push(route::transfer(a, s, &state[e.src], &e.cases));
@@ -496,6 +506,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
         ..Stats::default()
     };
     lap(&bdd, &mut stats, 0);
+    let h = route::admitted(&mut bdd, net, budget);
     let n = plan.needed(net, q, &goals);
     let sel = selection_bits(net);
     let guessed: Vec<usize> = (0..net.routers).filter(|&v| need[v] && plan.cut[v]).collect();
@@ -511,7 +522,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
     for comp in plan.groups(net, &goals, true) {
         let mut a = Bdds(&mut bdd);
         if !cyclic(net, &comp) {
-            state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel);
+            state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel, h);
             continue;
         }
         for &v in &comp {
@@ -529,7 +540,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
             round += 1;
             assert!(round <= cap, "no fixpoint after {cap} evaluations in a worsening group");
             queued[v] = false;
-            let r = chosen(&mut a, net, &goals, v, &state, &n[v], &sel);
+            let r = chosen(&mut a, net, &goals, v, &state, &n[v], &sel, h);
             if state[v] == r {
                 continue;
             }
@@ -546,7 +557,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
     let mut factors = Vec::new();
     for &c in &guessed {
         let mut a = Bdds(&mut bdd);
-        let best = chosen(&mut a, net, &goals, c, &state, &n[c], &sel);
+        let best = chosen(&mut a, net, &goals, c, &state, &n[c], &sel, h);
         factors.push(route::eq(&mut a, &state[c], &best));
     }
     let qf = query(&mut Bdds(&mut bdd), net, q, &state);
@@ -591,7 +602,6 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
         factors = rest.into_iter().map(|(&g, _)| g).collect();
         factors.push(e);
     }
-    let h = route::admitted(&mut bdd, net, budget);
     let mut r = h;
     for f in factors {
         r = bdd.and(r, f);
@@ -650,7 +660,8 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
     for comp in plan.groups(net, &goals, false) {
         let mut a = Exprs { bdd: &mut bdd, store: &mut store };
         if !cyclic(net, &comp) {
-            state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel);
+            let t = a.konst(true);
+            state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel, t);
             continue;
         }
         let mut ids = Vec::new();
@@ -661,7 +672,8 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
             ids.push(w);
         }
         for (&v, w) in comp.iter().zip(&ids) {
-            let best = chosen(&mut a, net, &goals, v, &state, &n[v], &sel);
+            let t = a.konst(true);
+            let best = chosen(&mut a, net, &goals, v, &state, &n[v], &sel, t);
             for (id, &b) in w.iter().zip(&best) {
                 if let Some(id) = id {
                     a.store.define(*id, b);
@@ -707,7 +719,7 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
                 if !need[v] {
                     return full[v].clone();
                 }
-                let best = chosen(&mut conc, net, &goals, v, &full, &every, &sel);
+                let best = chosen(&mut conc, net, &goals, v, &full, &every, &sel, true);
                 best.iter().enumerate().map(|(b, &x)| if n[v][b] { full[v][b] } else { x }).collect()
             })
             .collect();
@@ -718,7 +730,7 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
     }
     assert!(bdd.eval(h, |x| env[x as usize]), "the witness environment must be admitted");
     assert!(
-        routers.iter().all(|&v| chosen(&mut conc, net, &goals, v, &full, &every, &sel) == full[v]),
+        routers.iter().all(|&v| chosen(&mut conc, net, &goals, v, &full, &every, &sel, true) == full[v]),
         "the witness state must be stable inside the goals"
     );
     assert!(query(&mut Conc(&env), net, q, &full), "the witness state must satisfy the query");

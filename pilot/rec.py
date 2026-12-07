@@ -15,6 +15,8 @@ community bits, and, where stated, symbolic path-length or membership bits):
   clique N   N routers pairwise connected, each preferring routes through others when a
              community is set; AS membership bits prevent loops.
   backup N   A primary route and an N-router backup branch with symbolic communities.
+  gr N       A Gao-Rexford AS hierarchy (see `gr`); `odd` adds peer-preferring ASes.
+  ft K       A BGP fat-tree with symbolic link failures (see `ft`); `fixed` keeps links up.
 With `odd`, apart and chain add a three-router BAD GADGET whose flip depends on a community,
 so some environments have no stable state.
 """
@@ -220,13 +222,17 @@ def backup(o, n, comm):
     o.add(f'query nobackup no {q}{{lp=200}}')
 
 
-def gr(o, n, comm, origins=4):
+def gr(o, n, comm, odd=False):
     """A Gao-Rexford AS hierarchy: three peering tier-1 ASes, then each AS buys transit
     from two earlier ASes, with occasional peering. External advertisements at the last
     ASes carry symbolic communities (0: prepend twice upstream, 1: no export to peers),
     symbolic path length, and membership of tier-1 AS 0. Tier-1 ASes are tracked:
-    they drop paths that contain them and mark the paths they forward."""
+    they drop paths that contain them and mark the paths they forward. With `odd`, every
+    50th AS (from AS 6) prefers routes from peers over customer routes (local preference 250), a
+    common misconfiguration whose peer edges are no longer worsening."""
     n = max(n, 4)
+    # Small instances keep one origin, so that the references can enumerate them.
+    origins = 1 if n < 10 else 4
     o.lenw = 6
     t = 3
     o.head = (f'fields lp:8 len:6 comm:{max(comm, 2)} seen:{t}', 'key -lp +len')
@@ -245,6 +251,8 @@ def gr(o, n, comm, origins=4):
         rel += [(i, p, 'up') for p in ps]
         if i % 3 == 0 and i - 1 not in ps and i - 1 >= t:
             rel.append((i, i - 1, 'peer'))
+        elif odd and i % 50 == 6:
+            rel.append((i, next(j for j in range(i - 1, -1, -1) if j not in ps), 'peer'))
 
     def mark(v):
         return f' seen.{v}=1' if v < t else ''
@@ -262,7 +270,7 @@ def gr(o, n, comm, origins=4):
         elif kind == 'peer':
             o.add('case lp<200 : drop')
             o.add('case comm.1 : drop')
-            o.add(f'case true : lp=100 len+=1{mark(v)}')
+            o.add(f'case true : lp={250 if odd and v % 50 == 6 else 100} len+=1{mark(v)}')
         else:
             if v % 5 == 0:
                 o.add('case seen.0 : drop')
@@ -285,11 +293,59 @@ def gr(o, n, comm, origins=4):
             edge(a, b, 'up')
             edge(b, a, 'down')
     q = rs[t] if n > t else rs[0]
+    leaf = rs[max(t, n - origins - 1)]
+    o.add(f'query leaf some {leaf}{{lp=50,len>=4}}')
+    o.add(f'query top no {rs[0]}{{lp>=200}}')
     o.add(f'query cust some {q}{{lp=200}}')
     o.add(f'query via some {q}{{seen.0}}')
     o.add(f'query long some {q}{{len>=5}}')
     o.add(f'query noroute no {q}{{}}')
     o.add(f'query tier some {rs[1]}{{lp=100}} {rs[2]}{{lp=50}}')
+
+
+def ft(o, k, comm, fixed=False):
+    """A BGP fat-tree with one AS per switch: k pods of k/2 edge (ToR) and k/2 aggregation
+    switches, and (k/2)^2 cores; aggregation switch j of every pod connects to cores
+    j*k/2 .. j*k/2+k/2-1. ToR 0 of pod 0 originates the prefix with symbolic communities
+    and path length. Each physical link has a symbolic up bit (counted by failure budgets)
+    unless `fixed`. Community 0 keeps the route inside its pod (aggregation switches do not
+    export it to cores); community 1 makes cores prepend twice."""
+    h = k // 2
+    o.lenw = 6
+    o.head = (f'fields lp:8 len:6 comm:{max(comm, 2)}', 'key -lp +len')
+    comm = max(comm, 2)
+    tor = [[o.router() for _ in range(h)] for _ in range(k)]
+    agg = [[o.router() for _ in range(h)] for _ in range(k)]
+    core = [o.router() for _ in range(h * h)]
+    cb = o.bits(comm)
+    lb = o.bits(2)
+    o.add(f'origin {tor[0][0]} : lp=100 len={blist(lb, o.lenw)} comm={blist(cb, comm)}')
+    o.add(f'assume !e{cb[0]} | !e{cb[1]}')
+
+    def link(a, b, up, down):
+        bit = None if fixed else o.bit(True)
+        for (u, v, rules) in ((a, b, up), (b, a, down)):
+            o.add(f'edge {u} {v}')
+            if bit is not None:
+                o.add(f'case !e{bit} : drop')
+            for r in rules:
+                o.add(r)
+
+    plain = ['case true : lp=100 len+=1']
+    for p in range(k):
+        for i in range(h):
+            for j in range(h):
+                link(tor[p][i], agg[p][j], plain, plain)
+    for p in range(k):
+        for j in range(h):
+            for m in range(h):
+                link(agg[p][j], core[j * h + m], ['case comm.0 : drop'] + plain,
+                     ['case comm.1 : lp=100 len+=3'] + plain)
+    far = tor[-1][-1]
+    o.add(f'query cut no {far}{{}}')
+    o.add(f'query stretch some {far}{{len>=7}}')
+    o.add(f'query tagged some {far}{{comm.1}}')
+    o.add(f'query local some {tor[0][-1]}{{len<3}} !{far}{{}}')
 
 
 def main():
@@ -302,7 +358,8 @@ def main():
     elif fam == 'chain': gadgets(o, size, comm, odd, True)
     elif fam == 'clique': clique(o, size, comm)
     elif fam == 'backup': backup(o, size, comm)
-    elif fam == 'gr': gr(o, size, comm)
+    elif fam == 'gr': gr(o, size, comm, odd)
+    elif fam == 'ft': ft(o, size, comm, 'fixed' in sys.argv[5:])
     else: raise SystemExit(f'unknown family {fam}')
     with open(out, 'w') as f:
         f.write(f'# {" ".join(sys.argv[1:4])}{" odd" if odd else ""}\n')
