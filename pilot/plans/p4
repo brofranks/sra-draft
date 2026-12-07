@@ -1,0 +1,5 @@
+# Gao-Rexford hierarchies: realistic worsening policies at scale, fully symbolic inputs.
+gr 8 - none project 16 32 64 128 256 512
+gr 8 - none decide 16 32 64 128 256 512
+gr 8 - none smt 16 32 64 128 256 512
+gr 8 - 1 project 16 32 64 128 256 512

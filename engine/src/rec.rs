@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
 use crate::expr::{Expr, Store};
-use crate::net::{Net, Query, Test, Upd};
+use crate::net::{Cmp, Net, Query, Test, Upd, Val};
 use crate::route::{self, Alg, Bdds, Conc, Exprs};
 use crate::sat::{Cnf, SatTime};
 
@@ -92,6 +92,37 @@ impl Plan {
         let s = &net.schema;
         let mut bdd = Bdd::default();
         let generic: Vec<Node> = (0..s.width).map(|i| bdd.lit(SCRATCH + i, true)).collect();
+        // Every route a router can hold takes each field from an origin, a set constant, or
+        // the sender. A field that is never added to, bit-updated, or bound to an
+        // environment bit therefore only holds those constants, and the check ranges over
+        // senders within them.
+        let mut vals: Vec<Option<Vec<u64>>> = vec![Some(Vec::new()); s.names.len()];
+        for o in &net.origins {
+            for (f, v) in vals.iter_mut().enumerate() {
+                let bits = &o.bits[s.offs[f] as usize - 1..][..s.widths[f] as usize];
+                *v = v.take().filter(|_| bits.iter().all(|b| matches!(b, Val::Const(_)))).map(|mut v| {
+                    v.push(bits.iter().enumerate().map(|(i, b)| (matches!(b, Val::Const(true)) as u64) << i).sum());
+                    v
+                });
+            }
+        }
+        for u in net.edges.iter().flat_map(|e| &e.cases).flat_map(|c| c.action.iter().flatten()) {
+            match *u {
+                Upd::Set(f, c) => vals[f].iter_mut().for_each(|v| v.push(c)),
+                Upd::Add(f, _) | Upd::Bit(f, ..) => vals[f] = None,
+            }
+        }
+        let mut reach = TRUE;
+        for (f, v) in vals.iter().enumerate() {
+            let Some(v) = v else { continue };
+            let mut a = Bdds(&mut bdd);
+            let mut any = a.konst(false);
+            for &c in v {
+                let t = route::test(&mut a, s, &generic, &Test::Cmp(f, Cmp::Eq, c));
+                any = a.or(any, t);
+            }
+            reach = bdd.and(reach, any);
+        }
         let worse = net
             .edges
             .iter()
@@ -99,7 +130,8 @@ impl Plan {
                 let mut a = Bdds(&mut bdd);
                 let out = route::transfer(&mut a, s, &generic, &e.cases);
                 let worse = route::better(&mut a, s, &generic, &out);
-                a.0.diff(out[0], worse) == FALSE
+                let bad = a.0.diff(out[0], worse);
+                a.0.and(bad, reach) == FALSE
             })
             .collect::<Vec<_>>();
         let n = net.routers;
@@ -356,21 +388,28 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>) -> Answ
         for &v in &comp {
             state[v] = route::none(&mut a, s);
         }
-        let cap = 64 + 4 * comp.len();
+        // Worsening policies converge under asynchronous iteration to the unique stable
+        // state, so a router is re-evaluated only after one of its senders changed.
+        let cap = (64 + 4 * comp.len()) * comp.len();
+        let mut mine = vec![false; net.routers];
+        comp.iter().for_each(|&v| mine[v] = true);
+        let mut queued = mine.clone();
+        let mut work: std::collections::VecDeque<usize> = comp.iter().copied().collect();
         let mut round = 0;
-        loop {
+        while let Some(v) = work.pop_front() {
             round += 1;
-            assert!(round <= cap, "no fixpoint after {cap} rounds in a worsening group");
-            let next: Vec<Vec<Node>> = comp
-                .iter()
-                .map(|&v| chosen(&mut a, net, v, &state, &n, &sel))
-                .collect();
-            let same = comp.iter().zip(&next).all(|(&v, r)| state[v] == *r);
-            for (&v, r) in comp.iter().zip(next) {
-                state[v] = r;
+            assert!(round <= cap, "no fixpoint after {cap} evaluations in a worsening group");
+            queued[v] = false;
+            let r = chosen(&mut a, net, v, &state, &n, &sel);
+            if state[v] == r {
+                continue;
             }
-            if same {
-                break;
+            state[v] = r;
+            for e in net.edges.iter().filter(|e| e.src == v && mine[e.dst]) {
+                if !queued[e.dst] {
+                    queued[e.dst] = true;
+                    work.push_back(e.dst);
+                }
             }
         }
         stats.rounds = stats.rounds.max(round);

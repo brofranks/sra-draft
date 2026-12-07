@@ -220,6 +220,78 @@ def backup(o, n, comm):
     o.add(f'query nobackup no {q}{{lp=200}}')
 
 
+def gr(o, n, comm, origins=4):
+    """A Gao-Rexford AS hierarchy: three peering tier-1 ASes, then each AS buys transit
+    from two earlier ASes, with occasional peering. External advertisements at the last
+    ASes carry symbolic communities (0: prepend twice upstream, 1: no export to peers),
+    symbolic path length, and membership of tier-1 AS 0. Tier-1 ASes are tracked:
+    they drop paths that contain them and mark the paths they forward."""
+    n = max(n, 4)
+    o.lenw = 6
+    t = 3
+    o.head = (f'fields lp:8 len:6 comm:{max(comm, 2)} seen:{t}', 'key -lp +len')
+    comm = max(comm, 2)
+    rs = [o.router() for _ in range(n)]
+    rel = []
+    x = 12345
+    for i in range(n):
+        if i < t:
+            rel += [(i, j, 'peer') for j in range(i)]
+            continue
+        x = (x * 1103515245 + 12345) % 2**31
+        ps = sorted({x % i, (x // 7) % i}) if i > 1 else [0]
+        if len(ps) < 2 and i > 1:
+            ps.append((ps[0] + 1) % i)
+        rel += [(i, p, 'up') for p in ps]
+        if i % 3 == 0 and i - 1 not in ps and i - 1 >= t:
+            rel.append((i, i - 1, 'peer'))
+
+    def mark(v):
+        return f' seen.{v}=1' if v < t else ''
+
+    def edge(u, v, kind, link=None):
+        o.add(f'edge {u} {v}')
+        if link is not None:
+            o.add(f'case !e{link} : drop')
+        if v < t:
+            o.add(f'case seen.{v} : drop')
+        if kind == 'up':
+            o.add('case lp<200 : drop')
+            o.add(f'case comm.0 : lp=200 len+=3{mark(v)}')
+            o.add(f'case true : lp=200 len+=1{mark(v)}')
+        elif kind == 'peer':
+            o.add('case lp<200 : drop')
+            o.add('case comm.1 : drop')
+            o.add(f'case true : lp=100 len+=1{mark(v)}')
+        else:
+            if v % 5 == 0:
+                o.add('case seen.0 : drop')
+            o.add(f'case true : lp=50 len+=1{mark(v)}')
+
+    for r in rs[max(t + 1, n - origins):]:
+        av = o.bit(True)
+        cb = o.bits(comm)
+        lb = o.bits(2)
+        m = o.bit()
+        o.add(f'origin {r} e{av} : lp=250 len={blist(lb, o.lenw)} comm={blist(cb, comm)} seen={blist([m], t)}')
+        o.add(f'assume !e{cb[0]} | !e{lb[1]}')
+        o.add(f'assume !e{m} | !e{cb[1]}')
+    for (a, b, kind) in rel:
+        if kind == 'peer':
+            link = o.bit(True)
+            edge(a, b, kind, link)
+            edge(b, a, kind, link)
+        else:
+            edge(a, b, 'up')
+            edge(b, a, 'down')
+    q = rs[t] if n > t else rs[0]
+    o.add(f'query cust some {q}{{lp=200}}')
+    o.add(f'query via some {q}{{seen.0}}')
+    o.add(f'query long some {q}{{len>=5}}')
+    o.add(f'query noroute no {q}{{}}')
+    o.add(f'query tier some {rs[1]}{{lp=100}} {rs[2]}{{lp=50}}')
+
+
 def main():
     fam, size, comm, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
     odd = 'odd' in sys.argv[5:]
@@ -230,6 +302,7 @@ def main():
     elif fam == 'chain': gadgets(o, size, comm, odd, True)
     elif fam == 'clique': clique(o, size, comm)
     elif fam == 'backup': backup(o, size, comm)
+    elif fam == 'gr': gr(o, size, comm)
     else: raise SystemExit(f'unknown family {fam}')
     with open(out, 'w') as f:
         f.write(f'# {" ".join(sys.argv[1:4])}{" odd" if odd else ""}\n')
