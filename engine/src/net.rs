@@ -143,6 +143,11 @@ pub struct Net {
     pub origins: Vec<Origin>,
     pub edges: Vec<Edge>,
     pub queries: Vec<Query>,
+    /// Per router, the indices of its origins, incoming edges, and outgoing edges, in
+    /// declaration order.
+    pub born: Vec<Vec<usize>>,
+    pub into: Vec<Vec<usize>>,
+    pub out: Vec<Vec<usize>>,
 }
 
 #[derive(Debug)]
@@ -334,14 +339,19 @@ impl Net {
                 _ => panic!("{}", ctx("unknown item")),
             }
         }
+        net.born = vec![Vec::new(); net.routers];
+        net.into = vec![Vec::new(); net.routers];
+        net.out = vec![Vec::new(); net.routers];
+        net.origins.iter().enumerate().for_each(|(k, o)| net.born[o.router].push(k));
+        for (k, e) in net.edges.iter().enumerate() {
+            net.into[e.dst].push(k);
+            net.out[e.src].push(k);
+        }
         net
     }
 
     /// The offers of router `v`: its origins, then its incoming edges.
     pub fn sources(&self, v: usize) -> (Vec<&Origin>, Vec<&Edge>) {
-        (
-            self.origins.iter().filter(|o| o.router == v).collect(),
-            self.edges.iter().filter(|e| e.dst == v).collect(),
-        )
+        (self.born[v].iter().map(|&k| &self.origins[k]).collect(), self.into[v].iter().map(|&k| &self.edges[k]).collect())
     }
 }

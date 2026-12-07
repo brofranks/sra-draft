@@ -361,11 +361,20 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, directed: bool) -
         }
         up[v] = u;
         let g = route::graph(bdd, u);
-        for (k, e) in net.edges.iter().enumerate().filter(|(_, e)| e.dst == v) {
+        for &k in &net.into[v] {
+            let e = &net.edges[k];
+            // The offer reads only the environment bits its guards test, so only those are
+            // quantified (a cube over every bit costs its length on each call).
+            let mut bits: Vec<(u32, bool)> = e.cases.iter().flat_map(|c| c.guard.iter().flatten()).filter_map(|t| match *t {
+                Test::Env(v, _) => Some((v, true)),
+                _ => None,
+            }).collect();
+            bits.extend(bdd.support(u).into_iter().filter(|&v| v < ROUTE).map(|v| (v, true)));
+            let cube = bdd.cube(&bits);
             let mut a = Bdds(bdd);
             let out = route::transfer(&mut a, s, &x, &e.cases);
             let inside = route::apply(&mut a, &g, u, &out);
-            pre[k] = bdd.exists(inside, envs);
+            pre[k] = bdd.exists(inside, cube);
             let w = bdd.or(want[e.src], pre[k]);
             if w != want[e.src] {
                 want[e.src] = w;
@@ -395,8 +404,9 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, directed: bool) -
 fn chosen<A: Alg>(a: &mut A, net: &Net, goals: &Goals, v: usize, state: &[Vec<A::T>], keep: &[bool], sel: &[bool]) -> Vec<A::T> {
     let s = &net.schema;
     let f = a.konst(false);
-    let mut o: Vec<Vec<A::T>> = net.sources(v).0.into_iter().map(|g| route::origin(a, s, g)).collect();
-    for (e, _) in net.edges.iter().zip(&goals.live).filter(|(e, l)| **l && e.dst == v) {
+    let mut o: Vec<Vec<A::T>> = net.born[v].iter().map(|&k| route::origin(a, s, &net.origins[k])).collect();
+    for &k in net.into[v].iter().filter(|&&k| goals.live[k]) {
+        let e = &net.edges[k];
         o.push(route::transfer(a, s, &state[e.src], &e.cases));
     }
     for r in &mut o {
@@ -524,7 +534,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
                 continue;
             }
             state[v] = r;
-            for (e, _) in net.edges.iter().zip(&goals.live).filter(|(e, l)| **l && e.src == v && mine[e.dst]) {
+            for e in net.out[v].iter().filter(|&&k| goals.live[k]).map(|&k| &net.edges[k]).filter(|e| mine[e.dst]) {
                 if !queued[e.dst] {
                     queued[e.dst] = true;
                     work.push_back(e.dst);
