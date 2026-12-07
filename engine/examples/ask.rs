@@ -1,7 +1,7 @@
 //! `ask SPEC [none|BUDGET] [QUERY]`: answers a record spec's queries backward.
 //!
 //! One line per query: name, kind, `ask`, answer, environment count and FNV-1a hash,
-//! milliseconds, and statistics. `HYBRID_ASK` lists optional steps (`up`, `lazy`, `factor`, `canon`, `split`), and
+//! milliseconds, and statistics. `HYBRID_ASK` lists optional steps (`up`, `lazy`, `factor`, `canon`, `split`, `pin`), and
 //! `HYBRID_CHECK=1` compares every answer set with the forward record engine.
 
 use std::time::Instant;
@@ -20,7 +20,7 @@ fn run() {
     let budget = args.get(2).filter(|b| *b != "none").map(|b| b.parse().expect("budget"));
     let plan = Plan::new(&net);
     let flags = std::env::var("HYBRID_ASK").unwrap_or_default();
-    let opts = Opts { up: flags.contains("up"), lazy: flags.contains("lazy"), factor: flags.contains("factor"), canon: flags.contains("canon"), split: flags.contains("split") };
+    let opts = Opts { up: flags.contains("up"), lazy: flags.contains("lazy"), factor: flags.contains("factor"), canon: flags.contains("canon"), split: flags.contains("split"), pin: flags.contains("pin") };
     let check = std::env::var("HYBRID_CHECK").is_ok();
     let cut = plan.cut.iter().filter(|&&c| c).count();
     println!("# ask routers={} edges={} cut={cut} width={} env={} opts={flags}", net.routers, net.edges.len(), net.schema.width, net.env);
@@ -47,12 +47,12 @@ fn run() {
             String::new()
         };
         println!(
-            "{}\t{}\task\t{}\t{count}\t{}\t{ms:.1}\tasks={} hits={} goals={} up={} keys={} live={} depth={} pred={} redo={} split={} terms={} cut={} peak={} ms={:.1}/{:.1}/{:.1}{verdict}",
+            "{}\t{}\task\t{}\t{count}\t{}\t{ms:.1}\tasks={} hits={} goals={} up={} keys={} live={} depth={} pred={} redo={} split={} terms={} cut={} peak={} ms={:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}{verdict}",
             q.name,
             if q.no { "no" } else { "some" },
             if count > 0.0 { "sat" } else { "unsat" },
             hash.map_or("-".into(), |h| format!("{h:016x}")),
-            st.asks, st.hits, st.goals, st.up, st.keys, st.live, st.depth, st.pred, st.redo, st.split, st.terms, st.cut, st.peak, st.ms[0], st.ms[1], st.ms[2]
+            st.asks, st.hits, st.goals, st.up, st.keys, st.live, st.depth, st.pred, st.redo, st.split, st.terms, st.cut, st.peak, st.ms[0], st.ms[1], st.ms[2], st.ms[3], st.ms[4], st.ms[5]
         );
     }
     if bad {
