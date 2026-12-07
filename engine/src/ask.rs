@@ -113,6 +113,8 @@ pub struct Ask<'a> {
     /// Per cut router, its residual record; and the cut routers.
     guess: Vec<Option<Vec<Node>>>,
     read: Vec<usize>,
+    /// Per router, the bits of its residual record some goal has read.
+    bits: Vec<Vec<bool>>,
     /// The first block free for keys.
     base: u32,
     /// Tabled goals, their current answers, the goals that read each, and those to redo.
@@ -160,7 +162,7 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
-        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), stats: Stats::default() }
     }
 
     /// Predicate `p` with the route of `block` replaced by record `r`.
@@ -276,6 +278,11 @@ impl<'a> Ask<'a> {
         }
         self.stats.asks += 1;
         if let Some(g) = self.guess[v].clone() {
+            for x in self.bdd.support(p) {
+                if x >= ROUTE && (x - ROUTE) % BLOCKS == 0 {
+                    self.bits[v][((x - ROUTE) / BLOCKS) as usize] = true;
+                }
+            }
             return self.subst(p, 0, &g);
         }
         if self.opts.pin {
@@ -579,7 +586,17 @@ impl<'a> Ask<'a> {
     pub fn query(&mut self, q: &Query, budget: Option<usize>) -> Node {
         // The join is rebuilt until a pass leaves every answer it read unchanged.
         let mut any = self.join(q);
-        while self.settle() > 0 {
+        loop {
+            let read = self.bits.clone();
+            if self.settle() == 0 && read == self.bits && self.dirty.is_empty() {
+                // A join may have read further record bits; one more pass covers them.
+                let again = self.join(q);
+                if again == any && read == self.bits && self.dirty.is_empty() {
+                    break;
+                }
+                any = again;
+                continue;
+            }
             any = self.join(q);
         }
         let t = Instant::now();
@@ -623,7 +640,7 @@ impl Ask<'_> {
             let g = self.guess[c].clone().unwrap();
             let mut a = Bdds(&mut self.bdd);
             let eq = route::eq(&mut a, &self.x, &g);
-            let none = g.iter().fold(TRUE, |acc, &b| {
+            let mut none = g.iter().fold(TRUE, |acc, &b| {
                 let nb = a.not(b);
                 a.and(acc, nb)
             });
@@ -637,13 +654,15 @@ impl Ask<'_> {
                     same = self.bdd.and(same, e);
                 }
                 let mut held = self.pinned(c, same);
-                let rest: Vec<usize> = (1..x.len()).filter(|i| !self.key.contains(i)).collect();
+                // A bit of the record that no goal reads is free, so it needs no equation.
+                let rest: Vec<usize> = (1..x.len()).filter(|i| !self.key.contains(i) && self.bits[c][*i]).collect();
                 for i in rest {
                     let bit = self.pinned(c, x[i]);
                     let e = Bdds(&mut self.bdd).xnor(bit, g[i]);
                     held = self.bdd.and(held, e);
                 }
                 held = self.bdd.and(held, g[0]);
+                none = self.bdd.not(g[0]);
                 (held, self.pinned(c, x[0]))
             } else {
                 (self.body(c, eq), self.body(c, self.x[0]))
