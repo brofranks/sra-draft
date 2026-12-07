@@ -4,7 +4,7 @@
   rec_bench.py OUT.tsv PLAN [CAP_SECONDS]
 
 PLAN lines: `family comm odd|- budget method sizes...`, where method is `project` (BDD
-core), `decide` (circuit core + SAT), `smt` (flat Z3, one call per query), or `ref` (flat Z3
+core), `decide` (circuit core + SAT), `ask` (backward engine, steps from `HYBRID_ASK`), `smt` (flat Z3, one call per query), or `ref` (flat Z3
 projection by enumerating environments). Sizes run in order and stop at the first size
 that fails or times out. Rows already in OUT are skipped, so a rerun resumes.
 """
@@ -34,6 +34,7 @@ def run(method, path, budget, cap):
     cmd = {
         'project': [BIN, path, 'project', budget],
         'decide': [BIN, path, 'decide', budget],
+        'ask': [os.path.join(os.path.dirname(BIN), 'ask'), path, budget],
         'smt': [PY, os.path.join(ROOT, 'baselines/rec_smt.py'), path, 'decide', budget],
         'ref': [PY, os.path.join(ROOT, 'baselines/rec_smt.py'), path, 'project', budget],
     }[method]
