@@ -18,9 +18,12 @@ fn main() {
     let net = Net::parse(&std::fs::read_to_string(&args[1]).expect("spec must be readable"));
     let budget = args.get(3).filter(|b| *b != "none").map(|b| b.parse().expect("budget"));
     let plan = Plan::new(&net);
-    // `HYBRID_NEED=all` evaluates every router in the query's cone over every route: the
-    // forward baseline for comparisons.
-    let directed = std::env::var("HYBRID_NEED").map_or(true, |m| m != "all");
+    // `HYBRID_NEED` selects earlier evaluation modes for comparisons (see `rec::Need`).
+    let directed = match std::env::var("HYBRID_NEED").as_deref() {
+        Ok("all") => rec::Need::All,
+        Ok("goals") => rec::Need::Goals,
+        _ => rec::Need::Floor,
+    };
     let parse_ms = start.elapsed().as_secs_f64() * 1e3;
     let worse = plan.worse.iter().filter(|&&w| w).count();
     let cut = plan.cut.iter().filter(|&&c| c).count();
@@ -35,12 +38,12 @@ fn main() {
                 let (count, hash) = rec::summary(&a.bdd, a.set, net.env);
                 let st = &a.stats;
                 println!(
-                    "{}\t{kind}\tproject\t{}\t{count}\t{}\t{ms:.1}\trelevant={} live={} goal_nodes={} cut={} guess_bits={} rounds={} join={} peak={} ms={:.1}/{:.1}/{:.1} made={}/{}/{}",
+                    "{}\t{kind}\tproject\t{}\t{count}\t{}\t{ms:.1}\trelevant={} live={} goal_nodes={} cut={} guess_bits={} rounds={} join={} peak={} ms={:.1}/{:.1}/{:.1} made={}/{}/{} left={:.2e} bounds={} live2={}",
                     q.name,
                     if count > 0.0 { "sat" } else { "unsat" },
                     hash.map_or("-".into(), |h| format!("{h:016x}")),
                     st.relevant, st.live, st.goal_nodes, st.cut, st.guess_bits, st.rounds, st.join, st.peak,
-                    st.ms[0], st.ms[1], st.ms[2], st.made[0], st.made[1], st.made[2]
+                    st.ms[0], st.ms[1], st.ms[2], st.made[0], st.made[1], st.made[2], st.left, st.bounds, st.live2
                 );
             }
             "decide" if q.no => println!("{}\t{kind}\tdecide\tskip\t-\t-\t0", q.name),

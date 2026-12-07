@@ -324,9 +324,24 @@ pub struct Goals {
     pub live: Vec<bool>,
 }
 
-/// The goals of query `q`, in `bdd`. With `directed` unset, every router in the query's cone
-/// wants every route: the forward evaluation, kept as the baseline for comparisons.
-pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, directed: bool) -> Goals {
+/// How much of each router a query evaluates.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Need {
+    /// Every route of every router in the query's cone: the forward evaluation, kept as the
+    /// baseline for comparisons.
+    All,
+    /// The goals found by preimage from the query's atoms.
+    Goals,
+    /// Goals, and under a failure budget first only routes at least as preferred as the ones
+    /// held without failures (see [`project`]).
+    Floor,
+}
+
+/// The goals of query `q`, in `bdd`. With `floor`, the routers the query reads only want
+/// routes at least as preferred as their record in `floor`, per environment. With `inv`
+/// (per router, a predicate every route it can hold satisfies, see [`bounds`]), goals keep
+/// only routes inside it, so an edge no such route can use is dropped.
+pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, need: Need, floor: Option<&[Vec<Node>]>, inv: Option<&[Node]>) -> Goals {
     let s = &net.schema;
     let x = route::vars(bdd, s, 0);
     let y = route::vars(bdd, s, 1);
@@ -334,10 +349,23 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, directed: bool) -
     let envs = bdd.cube(&(0..net.env).map(|v| (v, true)).collect::<Vec<_>>());
     let xs = bdd.cube(&(0..s.width).map(|i| (ROUTE + 2 * i, true)).collect::<Vec<_>>());
     let mut want = vec![FALSE; net.routers];
-    if directed {
+    if need != Need::All {
         for at in q.dnf.iter().flatten() {
             let c = route::holds(&mut Bdds(bdd), s, &x, &at.tests);
-            let c = bdd.exists(c, envs);
+            let mut c = bdd.exists(c, envs);
+            if let Some(floor) = floor {
+                // Any route as preferred as the floor settles the atom either way, so the
+                // atom's own tests do not narrow the goal.
+                let f = &floor[at.router];
+                let mut a = Bdds(bdd);
+                let lose = route::better(&mut a, s, f, &x);
+                let keep = a.not(lose);
+                let keep = a.and(keep, f[0]);
+                c = a.and(x[0], keep);
+            }
+            if let Some(inv) = inv {
+                c = bdd.and(c, inv[at.router]);
+            }
             want[at.router] = bdd.or(want[at.router], c);
         }
         // Given the guesses at cut routers, every other router has one record (the rest of
@@ -374,18 +402,21 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, directed: bool) -
         let g = route::graph(bdd, u);
         for &k in &net.into[v] {
             let e = &net.edges[k];
-            // The offer reads only the environment bits its guards test, so only those are
-            // quantified (a cube over every bit costs its length on each call).
-            let mut bits: Vec<(u32, bool)> = e.cases.iter().flat_map(|c| c.guard.iter().flatten()).filter_map(|t| match *t {
+            // The offer adds only the environment bits its guards test, so only those are
+            // quantified (a cube over every bit costs its length on each call). Environment
+            // bits of a floor stay: the goal then holds per environment.
+            let bits: Vec<(u32, bool)> = e.cases.iter().flat_map(|c| c.guard.iter().flatten()).filter_map(|t| match *t {
                 Test::Env(v, _) => Some((v, true)),
                 _ => None,
             }).collect();
-            bits.extend(bdd.support(u).into_iter().filter(|&v| v < ROUTE).map(|v| (v, true)));
             let cube = bdd.cube(&bits);
             let mut a = Bdds(bdd);
             let out = route::transfer(&mut a, s, &x, &e.cases);
             let inside = route::apply(&mut a, &g, u, &out);
             pre[k] = bdd.exists(inside, cube);
+            if let Some(inv) = inv {
+                pre[k] = bdd.and(pre[k], inv[e.src]);
+            }
             let w = bdd.or(want[e.src], pre[k]);
             if w != want[e.src] {
                 want[e.src] = w;
@@ -441,6 +472,41 @@ fn chosen<A: Alg>(a: &mut A, net: &Net, goals: &Goals, v: usize, state: &[Vec<A:
     best.into_iter().enumerate().map(|(b, x)| if keep[b] { x } else { f }).collect()
 }
 
+/// Iterates the routers of worsening group `comp` from "no routes" to their stable state,
+/// and returns the number of evaluations.
+///
+/// Worsening policies converge under asynchronous iteration to the unique stable state, so
+/// a router is re-evaluated only after one of its senders changed.
+#[allow(clippy::too_many_arguments)]
+fn settle<A: Alg>(a: &mut A, net: &Net, goals: &Goals, comp: &[usize], state: &mut [Vec<A::T>], n: &[Vec<bool>], sel: &[bool], care: A::T) -> usize {
+    for &v in comp {
+        state[v] = route::none(a, &net.schema);
+    }
+    let cap = (64 + 4 * comp.len()) * comp.len();
+    let mut mine = vec![false; net.routers];
+    comp.iter().for_each(|&v| mine[v] = true);
+    let mut queued = mine.clone();
+    let mut work: std::collections::VecDeque<usize> = comp.iter().copied().collect();
+    let mut round = 0;
+    while let Some(v) = work.pop_front() {
+        round += 1;
+        assert!(round <= cap, "no fixpoint after {cap} evaluations in a worsening group");
+        queued[v] = false;
+        let r = chosen(a, net, goals, v, state, &n[v], sel, care);
+        if state[v] == r {
+            continue;
+        }
+        state[v] = r;
+        for e in net.out[v].iter().filter(|&&k| goals.live[k]).map(|&k| &net.edges[k]).filter(|e| mine[e.dst]) {
+            if !queued[e.dst] {
+                queued[e.dst] = true;
+                work.push_back(e.dst);
+            }
+        }
+    }
+    round
+}
+
 /// The bits selection reads: the valid bit and every key field.
 fn selection_bits(net: &Net) -> Vec<bool> {
     let s = &net.schema;
@@ -487,6 +553,11 @@ pub struct Stats {
     /// Milliseconds and nodes created by the phases: goals, evaluation, elimination.
     pub ms: [f64; 3],
     pub made: [usize; 3],
+    /// Under a floor: the share of admitted environments left for the second evaluation,
+    /// the routers whose bound was kept, and the live edges of the second evaluation.
+    pub left: f64,
+    pub bounds: usize,
+    pub live2: usize,
 }
 
 pub struct Answer {
@@ -497,18 +568,130 @@ pub struct Answer {
     pub stats: Stats,
 }
 
+/// Every router's record inside `goals` on the environments in `care`, for goals that reach
+/// no cut router. Records hold the bits the query depends on, and with `keys` also the
+/// valid and key bits, which a receiver that overwrites them does not read.
+#[allow(clippy::too_many_arguments)]
+fn evaluate(bdd: &mut Bdd, net: &Net, plan: &Plan, q: &Query, goals: &Goals, care: Node, keys: bool, stats: &mut Stats) -> Vec<Vec<Node>> {
+    let mut n = plan.needed(net, q, goals);
+    let sel = selection_bits(net);
+    if keys {
+        n.iter_mut().for_each(|r| r.iter_mut().zip(&sel).for_each(|(x, &y)| *x |= y));
+    }
+    let mut a = Bdds(bdd);
+    let mut state: Vec<Vec<Node>> = vec![route::none(&mut a, &net.schema); net.routers];
+    for comp in plan.groups(net, goals, true) {
+        if !cyclic(net, &comp) {
+            state[comp[0]] = chosen(&mut a, net, goals, comp[0], &state, &n[comp[0]], &sel, care);
+            continue;
+        }
+        let round = settle(&mut a, net, goals, &comp, &mut state, &n, &sel, care);
+        stats.rounds = stats.rounds.max(round);
+    }
+    state
+}
+
+/// Per router, a verified bound on the routes it can hold under any failures, and how many
+/// candidate facts survived. The candidates say that a route inside the router's goal is no
+/// more preferred than its record in `floor` (the routes held when nothing fails), with
+/// none where the floor has none, and that each of its other bits equals the floor's.
+///
+/// A candidate is kept only if inductive: an origin must satisfy it, and across each live
+/// edge a sender route inside the sender's bound must make an offer that satisfies it. A
+/// failing candidate is dropped and the router's receivers are checked again. Every state
+/// of the iteration from "no routes" then satisfies the surviving facts, and so does the
+/// stable state it reaches. Senders range over the routes any router can hold ([`reach`]),
+/// which every bound includes: without it, an edge that sets a field would turn a route no
+/// router holds into an offer above the floor.
+fn bounds(bdd: &mut Bdd, net: &Net, goals: &Goals, floor: &[Vec<Node>]) -> (Vec<Node>, usize) {
+    let s = &net.schema;
+    let x = route::vars(bdd, s, 0);
+    let held = reach(bdd, net);
+    let assume = route::admitted(bdd, net, None);
+    let assume = bdd.and(assume, held);
+    let sel = selection_bits(net);
+    let mut facts: Vec<Vec<Node>> = (0..net.routers)
+        .map(|v| {
+            if goals.up[v] == FALSE {
+                return Vec::new();
+            }
+            let mut a = Bdds(bdd);
+            let above = route::better(&mut a, s, &x, &floor[v]);
+            let below = a.not(above);
+            let mut fs = vec![a.and(floor[v][0], below)];
+            fs.extend((0..s.width as usize).filter(|&b| !sel[b]).map(|b| a.xnor(x[b], floor[v][b])));
+            let outside = a.not(goals.up[v]);
+            fs.into_iter().map(|f| a.or(outside, f)).collect()
+        })
+        .collect();
+    let all = |bdd: &mut Bdd, fs: &[Node]| fs.iter().fold(TRUE, |acc, &f| bdd.and(acc, f));
+    let mut inv: Vec<Node> = facts.iter().map(|fs| all(bdd, fs)).collect();
+    let mut queued: Vec<bool> = facts.iter().map(|fs| !fs.is_empty()).collect();
+    let mut work: Vec<usize> = (0..net.routers).filter(|&v| queued[v]).collect();
+    while let Some(v) = work.pop() {
+        queued[v] = false;
+        // Every offer `v` can receive from a sender inside its bound, as (valid, record).
+        let mut a = Bdds(bdd);
+        let mut offers = Vec::new();
+        for &k in &net.born[v] {
+            let o = route::origin(&mut a, s, &net.origins[k]);
+            offers.push((a.and(o[0], assume), o));
+        }
+        for &k in net.into[v].iter().filter(|&&k| goals.live[k]) {
+            let e = &net.edges[k];
+            let out = route::transfer(&mut a, s, &x, &e.cases);
+            let from = a.and(inv[e.src], assume);
+            offers.push((a.and(out[0], from), out));
+        }
+        let before = facts[v].len();
+        let fs = std::mem::take(&mut facts[v]);
+        for f in fs {
+            let g = route::graph(a.0, f);
+            let holds = offers.iter().all(|(valid, o)| {
+                let inside = route::apply(&mut a, &g, f, o);
+                a.0.diff(*valid, inside) == FALSE
+            });
+            if holds {
+                facts[v].push(f);
+            }
+        }
+        if facts[v].len() == before {
+            continue;
+        }
+        inv[v] = all(bdd, &facts[v]);
+        for &k in net.out[v].iter().filter(|&&k| goals.live[k]) {
+            let w = net.edges[k].dst;
+            if !queued[w] && !facts[w].is_empty() {
+                queued[w] = true;
+                work.push(w);
+            }
+        }
+    }
+    let kept = facts.iter().map(Vec::len).sum();
+    (inv.into_iter().map(|i| bdd.and(i, held)).collect(), kept)
+}
+
 /// The BDD core: the exact environment set of one query.
-pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed: bool) -> Answer {
+///
+/// Under a failure budget and [`Need::Floor`], with no cut router in the goals, evaluation
+/// is layered. The records held when nothing fails are a floor: the first pass under the
+/// budget asks the routers the query reads only for routes at least as preferred as their
+/// floor. Together with the verified bounds of [`bounds`] (no route more preferred than
+/// the floor), that keeps just the edges that can deliver a route as preferred as the
+/// floor. Where every such router still holds one, that route is its true best and the
+/// query is settled. The remaining environments are evaluated again with the plain goals
+/// inside the bounds, so the result is exact whether or not a failure can improve a route.
+pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, mode: Need) -> Answer {
     let s = &net.schema;
     let width = s.width;
     let mut bdd = Bdd::default();
     let mut clock = (Instant::now(), 0);
     let mut lap = |bdd: &Bdd, stats: &mut Stats, i: usize| {
-        stats.ms[i] = clock.0.elapsed().as_secs_f64() * 1e3;
-        stats.made[i] = bdd.size() - clock.1;
+        stats.ms[i] += clock.0.elapsed().as_secs_f64() * 1e3;
+        stats.made[i] += bdd.size() - clock.1;
         clock = (Instant::now(), bdd.size());
     };
-    let goals = goals(net, plan, q, &mut bdd, directed);
+    let goals = goals(net, plan, q, &mut bdd, mode, None, None);
     let need: Vec<bool> = goals.up.iter().map(|&u| u != FALSE).collect();
     let mut stats = Stats {
         relevant: need.iter().filter(|&&b| b).count(),
@@ -518,6 +701,46 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
     };
     lap(&bdd, &mut stats, 0);
     let h = route::admitted(&mut bdd, net, budget);
+    if mode == Need::Floor && budget.is_some() && !net.fail.is_empty() && !(0..net.routers).any(|v| need[v] && plan.cut[v]) {
+        let h0 = route::admitted(&mut bdd, net, Some(0));
+        let s0 = evaluate(&mut bdd, net, plan, q, &goals, h0, true, &mut stats);
+        // Records under no failure are zero unless every failure bit is true, so dropping
+        // those bits leaves the floor as a function of the other inputs.
+        let fails = bdd.cube(&net.fail.iter().map(|&v| (v, true)).collect::<Vec<_>>());
+        let floor: Vec<Vec<Node>> = (0..net.routers)
+            .map(|v| if need[v] { s0[v].iter().map(|&x| bdd.exists(x, fails)).collect() } else { Vec::new() })
+            .collect();
+        lap(&bdd, &mut stats, 1);
+        let (inv, kept) = bounds(&mut bdd, net, &goals, &floor);
+        stats.bounds = kept;
+        let tight = self::goals(net, plan, q, &mut bdd, mode, Some(&floor), Some(&inv));
+        stats.relevant = tight.up.iter().filter(|&&u| u != FALSE).count();
+        stats.live = tight.live.iter().filter(|&&l| l).count();
+        stats.goal_nodes = tight.graph.iter().map(Vec::len).sum();
+        lap(&bdd, &mut stats, 0);
+        let s1 = evaluate(&mut bdd, net, plan, q, &tight, h, false, &mut stats);
+        lap(&bdd, &mut stats, 1);
+        let mut settled = TRUE;
+        for at in q.dnf.iter().flatten() {
+            settled = bdd.and(settled, s1[at.router][0]);
+        }
+        let q1 = query(&mut Bdds(&mut bdd), net, q, &s1);
+        let a1 = bdd.and(settled, q1);
+        let rest = bdd.diff(h, settled);
+        stats.left = bdd.density(rest) / bdd.density(h);
+        let loose = self::goals(net, plan, q, &mut bdd, mode, None, Some(&inv));
+        stats.live2 = loose.live.iter().filter(|&&l| l).count();
+        lap(&bdd, &mut stats, 0);
+        let s2 = evaluate(&mut bdd, net, plan, q, &loose, rest, false, &mut stats);
+        let q2 = query(&mut Bdds(&mut bdd), net, q, &s2);
+        let a2 = bdd.and(rest, q2);
+        let r = bdd.or(a1, a2);
+        let r = bdd.and(r, h);
+        lap(&bdd, &mut stats, 1);
+        let set = if q.no { bdd.diff(h, r) } else { r };
+        stats.peak = bdd.peak;
+        return Answer { set, bdd, stats };
+    }
     let n = plan.needed(net, q, &goals);
     let sel = selection_bits(net);
     let guessed: Vec<usize> = (0..net.routers).filter(|&v| need[v] && plan.cut[v]).collect();
@@ -553,33 +776,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directe
             state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel, care);
             continue;
         }
-        for &v in &comp {
-            state[v] = route::none(&mut a, s);
-        }
-        // Worsening policies converge under asynchronous iteration to the unique stable
-        // state, so a router is re-evaluated only after one of its senders changed.
-        let cap = (64 + 4 * comp.len()) * comp.len();
-        let mut mine = vec![false; net.routers];
-        comp.iter().for_each(|&v| mine[v] = true);
-        let mut queued = mine.clone();
-        let mut work: std::collections::VecDeque<usize> = comp.iter().copied().collect();
-        let mut round = 0;
-        while let Some(v) = work.pop_front() {
-            round += 1;
-            assert!(round <= cap, "no fixpoint after {cap} evaluations in a worsening group");
-            queued[v] = false;
-            let r = chosen(&mut a, net, &goals, v, &state, &n[v], &sel, care);
-            if state[v] == r {
-                continue;
-            }
-            state[v] = r;
-            for e in net.out[v].iter().filter(|&&k| goals.live[k]).map(|&k| &net.edges[k]).filter(|e| mine[e.dst]) {
-                if !queued[e.dst] {
-                    queued[e.dst] = true;
-                    work.push_back(e.dst);
-                }
-            }
-        }
+        let round = settle(&mut a, net, &goals, &comp, &mut state, &n, &sel, care);
         stats.rounds = stats.rounds.max(round);
     }
     let mut factors = Vec::new();
@@ -666,13 +863,13 @@ pub struct Witness {
 
 /// The circuit core: one environment with a stable state satisfying `q` (`some` only), each
 /// group of cyclic routers kept as equations and sent to SAT, the rest substituted.
-pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed: bool) -> (Option<Witness>, Stats) {
+pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, mode: Need) -> (Option<Witness>, Stats) {
     assert!(!q.no, "the circuit core decides `some` queries only");
     let s = &net.schema;
     let mut bdd = Bdd::default();
     let mut store = Store::default();
     let start = Instant::now();
-    let goals = goals(net, plan, q, &mut bdd, directed);
+    let goals = goals(net, plan, q, &mut bdd, mode, None, None);
     let need: Vec<bool> = goals.up.iter().map(|&u| u != FALSE).collect();
     let mut stats = Stats {
         relevant: need.iter().filter(|&&b| b).count(),
@@ -684,12 +881,26 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
     let start = Instant::now();
     let n = plan.needed(net, q, &goals);
     let sel = selection_bits(net);
+    let h = route::admitted(&mut bdd, net, budget);
+    let care = Expr::Env(h);
     let mut state: Vec<Vec<Expr>> = vec![route::none(&mut Exprs { bdd: &mut bdd, store: &mut store }, s); net.routers];
     for comp in plan.groups(net, &goals, false) {
         let mut a = Exprs { bdd: &mut bdd, store: &mut store };
         if !cyclic(net, &comp) {
-            let t = a.konst(true);
-            state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel, t);
+            state[comp[0]] = chosen(&mut a, net, &goals, comp[0], &state, &n[comp[0]], &sel, care);
+            continue;
+        }
+        // A worsening group that reads no unresolved wire is a function of the environment
+        // alone, and is iterated to its stable state; only groups with a non-worsening
+        // cycle, and groups downstream of them, stay as equations.
+        let mut mine = vec![false; net.routers];
+        comp.iter().for_each(|&v| mine[v] = true);
+        let inner = net.edges.iter().zip(&plan.worse).zip(&goals.live).all(|((e, w), l)| *w || !*l || !mine[e.src] || !mine[e.dst]);
+        let fed = comp.iter().flat_map(|&v| &net.into[v]).filter(|&&k| goals.live[k]).map(|&k| net.edges[k].src).filter(|&u| !mine[u]);
+        let pure = inner && fed.flat_map(|u| state[u].clone()).all(|x| matches!(a.store.resolve(a.bdd, x), Expr::Env(_)));
+        if pure {
+            let round = settle(&mut a, net, &goals, &comp, &mut state, &n, &sel, care);
+            stats.rounds = stats.rounds.max(round);
             continue;
         }
         let mut ids = Vec::new();
@@ -700,8 +911,7 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
             ids.push(w);
         }
         for (&v, w) in comp.iter().zip(&ids) {
-            let t = a.konst(true);
-            let best = chosen(&mut a, net, &goals, v, &state, &n[v], &sel, t);
+            let best = chosen(&mut a, net, &goals, v, &state, &n[v], &sel, care);
             for (id, &b) in w.iter().zip(&best) {
                 if let Some(id) = id {
                     a.store.define(*id, b);
@@ -709,7 +919,6 @@ pub fn decide(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, directed
             }
         }
     }
-    let h = route::admitted(&mut bdd, net, budget);
     let qe = query(&mut Exprs { bdd: &mut bdd, store: &mut store }, net, q, &state);
     let mut cnf = Cnf::new(net.env);
     let routers: Vec<usize> = (0..net.routers).filter(|&v| need[v]).collect();

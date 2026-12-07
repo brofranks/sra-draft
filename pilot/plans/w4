@@ -1,0 +1,7 @@
+# Fat-trees after floor layering; `goals` rows are the same build with HYBRID_NEED=goals.
+ft 2 - 1 project 4 8 12 16 20 24
+ft 2 - 2 project 4 8 12 16 20 24
+ft 2 - 3 project 4 8 12 16
+ft 2 - 1 decide 4 8 12 16 20
+gr 8 - 1 project 256 1024 4096
+gr 8 - 2 project 256 1024 4096

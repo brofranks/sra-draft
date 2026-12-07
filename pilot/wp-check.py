@@ -28,7 +28,7 @@ def rows(cmd, env=None):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    budgets = ['none', '1']
+    budgets = ['none', '1', '2']
     decide = '--decide' in sys.argv
     bad = 0
     for spec in args:
