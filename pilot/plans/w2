@@ -1,0 +1,6 @@
+# Fat-trees with symbolic link failures, communities, and path length.
+ft 2 - 1 project 4 6 8 10 12 16 20
+ft 2 - 2 project 4 6 8 10 12 16
+ft 2 - 1 decide 4 6 8 10 12 16 20
+ft 2 - none project 4 6
+ft 2 - 1 smt 4 6 8

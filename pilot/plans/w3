@@ -1,0 +1,4 @@
+# Gao-Rexford hierarchies with goals, at depth; monolithic SMT for reference.
+gr 8 - none project 256 1024 4096 8192
+gr 8 - none decide 256 1024 4096 8192
+gr 8 - none smt 16 32

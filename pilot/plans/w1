@@ -1,0 +1,4 @@
+# Misconfigured Gao-Rexford hierarchies: cut groups with goals.
+gr 8 odd none project 16 32 64 128 256 512 1024
+gr 8 odd none decide 16 32 64 128 256 512 1024
+gr 8 odd 1 project 16 32 64 128 256 512 1024
