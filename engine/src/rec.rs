@@ -25,7 +25,7 @@ use std::time::Instant;
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
 use crate::expr::{Expr, Store};
 use crate::net::{Cmp, Net, Query, Test, Upd, Val};
-use crate::route::{self, Alg, Bdds, Conc, Exprs, ROUTE};
+use crate::route::{self, Alg, BLOCKS, Bdds, Conc, Exprs, ROUTE};
 use crate::sat::{Cnf, SatTime};
 
 /// The strongly connected components of `adj` restricted to `alive`, sinks first.
@@ -347,7 +347,7 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, need: Need, floor
     let y = route::vars(bdd, s, 1);
     let valid = x[0];
     let envs = bdd.cube(&(0..net.env).map(|v| (v, true)).collect::<Vec<_>>());
-    let xs = bdd.cube(&(0..s.width).map(|i| (ROUTE + 2 * i, true)).collect::<Vec<_>>());
+    let xs = bdd.cube(&(0..s.width).map(|i| (ROUTE + BLOCKS * i, true)).collect::<Vec<_>>());
     let mut want = vec![FALSE; net.routers];
     if need != Need::All {
         for at in q.dnf.iter().flatten() {
@@ -428,7 +428,7 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, need: Need, floor
         .iter()
         .map(|&u| {
             let mut r = vec![false; s.width as usize];
-            bdd.support(u).into_iter().filter(|&v| v >= ROUTE).for_each(|v| r[((v - ROUTE) / 2) as usize] = true);
+            bdd.support(u).into_iter().filter(|&v| v >= ROUTE).for_each(|v| r[((v - ROUTE) / BLOCKS) as usize] = true);
             r
         })
         .collect();
@@ -761,7 +761,7 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, mode: N
     for &c in &guessed {
         // Only the needed bits are guessed (the rest are false), so the other bits of the
         // held routes are projected away first.
-        let other = bdd.cube(&(0..width).filter(|&i| !n[c][i as usize]).map(|i| (ROUTE + 2 * i, true)).collect::<Vec<_>>());
+        let other = bdd.cube(&(0..width).filter(|&i| !n[c][i as usize]).map(|i| (ROUTE + BLOCKS * i, true)).collect::<Vec<_>>());
         let mine = bdd.exists(held, other);
         let g = route::graph(&bdd, mine);
         let mut a = Bdds(&mut bdd);
