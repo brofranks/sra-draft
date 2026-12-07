@@ -70,6 +70,10 @@ pub struct Opts {
     /// The keys a goal is asked about are widened to every key at least as preferred, the
     /// set its challengers range over anyway, so the sets take few distinct values.
     pub wide: bool,
+    /// One comparison per goal: the offers' exact-key relations are joined once with
+    /// "above `k`", and ties are decided by the earlier offers' exact-key relations,
+    /// in place of two comparisons per offer. For pinned goals.
+    pub sum: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -542,6 +546,33 @@ impl<'a> Ask<'a> {
                 any
             })
             .collect();
+        if pin && self.opts.sum {
+            // Where each offer is valid with key exactly `k`, at the asked keys and above.
+            let up = self.widen(asked);
+            let exact = self.bdd.and(same, self.x[0]);
+            let exact = self.bdd.and(exact, up);
+            let e: Vec<Node> = (0..n).map(|i| self.offer(v, i, exact)).collect();
+            let t = Instant::now();
+            let all = e.iter().fold(FALSE, |acc, &o| self.bdd.or(acc, o));
+            // Some offer has a key above `k`: the union moved to a scratch block and
+            // joined with the order.
+            let high = self.key(BLOCKS - 2);
+            let moved = self.rename(all, &[block], &[BLOCKS - 2]);
+            let over = route::better(&mut Bdds(&mut self.bdd), s, &high, &k);
+            let pairs = self.bdd.and(moved, over);
+            let hs = self.cube(BLOCKS - 2, self.key.clone().into_iter());
+            let above = self.bdd.exists(pairs, hs);
+            self.stats.ms[1] += t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let (mut any, mut tied) = (FALSE, above);
+            for i in 0..n {
+                let wins = self.bdd.diff(d[i], tied);
+                any = self.bdd.or(any, wins);
+                tied = self.bdd.or(tied, e[i]);
+            }
+            self.stats.ms[5] += t.elapsed().as_secs_f64() * 1e3;
+            return any;
+        }
         // Offers before the last that can deliver a candidate are compared from above
         // (ties lose to them), offers after the first from below.
         let first = d.iter().position(|&x| x != FALSE).unwrap_or(n);
