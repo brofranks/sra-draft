@@ -846,7 +846,8 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, mode: N
 
 /// Number and FNV-1a hash of the environments in `f` (hash only up to 22 bits).
 pub fn summary(bdd: &Bdd, f: Node, env: u32) -> (f64, Option<u64>) {
-    let count = bdd.density(f) * (env as f64).exp2();
+    let (m, e) = bdd.scaled(f);
+    let count = if m == 0.0 { 0.0 } else { m * ((e + env as i64) as f64).exp2() };
     if env > 22 {
         return (count, None);
     }

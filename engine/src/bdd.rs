@@ -482,6 +482,30 @@ impl Bdd {
     }
 
     /// The fraction of all assignments that satisfy `f`.
+    /// The fraction of assignments satisfying `f` as `m * 2^e`, which stays exact where
+    /// the fraction itself is below the smallest float.
+    pub fn scaled(&self, f: Node) -> (f64, i64) {
+        fn go(bdd: &Bdd, f: Node, memo: &mut HashMap<Node, (f64, i64)>) -> (f64, i64) {
+            if f <= TRUE {
+                return (f as f64, 0);
+            }
+            if let Some(&p) = memo.get(&f) {
+                return p;
+            }
+            let (_, lo, hi) = bdd.nodes[f as usize];
+            let ((a, i), (b, j)) = (go(bdd, lo, memo), go(bdd, hi, memo));
+            // The sum at the larger exponent, renormalized to a mantissa in [1, 2).
+            let e = if a == 0.0 { j } else if b == 0.0 { i } else { i.max(j) };
+            let at = |x: f64, k: i64| if x == 0.0 { 0.0 } else { x * ((k - e) as f64).exp2() };
+            let m = at(a, i) + at(b, j);
+            let shift = if m == 0.0 { 0 } else { m.log2().floor() as i64 };
+            let p = (m / (shift as f64).exp2(), e + shift - 1);
+            memo.insert(f, p);
+            p
+        }
+        go(self, f, &mut HashMap::new())
+    }
+
     pub fn density(&self, f: Node) -> f64 {
         fn go(bdd: &Bdd, f: Node, memo: &mut HashMap<Node, f64>) -> f64 {
             if f <= TRUE {
