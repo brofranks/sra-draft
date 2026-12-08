@@ -193,6 +193,38 @@ impl Alg for Conc<'_> {
     }
 }
 
+/// Kleene three-valued evaluation under a partial environment: `None` is unknown, and an
+/// operation is known whenever every completion of its unknown inputs agrees.
+pub struct Tern<'a>(pub &'a [Option<bool>]);
+
+impl Alg for Tern<'_> {
+    type T = Option<bool>;
+    fn konst(&mut self, b: bool) -> Option<bool> {
+        Some(b)
+    }
+    fn env(&mut self, v: u32) -> Option<bool> {
+        self.0[v as usize]
+    }
+    fn and(&mut self, a: Option<bool>, b: Option<bool>) -> Option<bool> {
+        match (a, b) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+    fn not(&mut self, a: Option<bool>) -> Option<bool> {
+        a.map(|x| !x)
+    }
+    fn ite(&mut self, c: Option<bool>, a: Option<bool>, b: Option<bool>) -> Option<bool> {
+        match c {
+            Some(true) => a,
+            Some(false) => b,
+            None if a == b => a,
+            None => None,
+        }
+    }
+}
+
 /// The bits of field `f` of record `r`, LSB first.
 fn field<'r, T>(s: &Schema, r: &'r [T], f: usize) -> &'r [T] {
     let o = s.offs[f] as usize;

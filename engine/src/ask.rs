@@ -1061,25 +1061,9 @@ impl<'a> Ask<'a> {
 
     /// The admitted environments with a stable state satisfying `q` (for `no` queries, those
     /// without one).
-    pub fn query(&mut self, q: &Query, budget: Option<usize>) -> Node {
-        if self.opts.narrow {
-            self.narrow();
-        }
-        // The join is rebuilt until a pass leaves every answer it read unchanged.
-        let mut any = self.join(q);
-        loop {
-            let read = self.bits.clone();
-            if self.settle() == 0 && read == self.bits && self.dirty.is_empty() {
-                // A join may have read further record bits; one more pass covers them.
-                let again = self.join(q);
-                if again == any && read == self.bits && self.dirty.is_empty() {
-                    break;
-                }
-                any = again;
-                continue;
-            }
-            any = self.join(q);
-        }
+    /// The query factor and the agreement and reach factors with every residual record
+    /// eliminated, within the admitted environments.
+    fn project(&mut self, any: Vec<Node>, budget: Option<usize>) -> Node {
         let was = self.enter(2);
         let s = &self.net.schema;
         let mut factors = any;
@@ -1111,6 +1095,50 @@ impl<'a> Ask<'a> {
         let h = route::admitted(&mut self.bdd, self.net, budget);
         let r = factors.iter().fold(h, |f, &g| self.bdd.and(f, g));
         self.enter(was);
+        r
+    }
+
+    /// Restricts cut router `v`'s residual record to no route or one of `keys` (values of
+    /// the key fields in order). Exact when every stable state of every admitted
+    /// environment keeps `v` inside the list (`pilot/candidates.py` proves it by search).
+    pub fn candidates(&mut self, v: usize, keys: &[Vec<u64>]) {
+        assert!(self.opts.reach, "candidate keys refine the `reach` factors");
+        let b = self.guess[..v].iter().flatten().count();
+        let s = &self.net.schema;
+        let r = route::vars(&mut self.bdd, s, b as u32 + 1);
+        let mut any = self.bdd.not(r[0]);
+        for k in keys {
+            let mut all = TRUE;
+            for (&(f, _), &val) in s.key.iter().zip(k) {
+                let t = route::test(&mut Bdds(&mut self.bdd), s, &r, &crate::net::Test::Cmp(f, crate::net::Cmp::Eq, val));
+                all = self.bdd.and(all, t);
+            }
+            any = self.bdd.or(any, all);
+        }
+        self.reached[b] = self.bdd.and(self.reached[b], any);
+    }
+
+    pub fn query(&mut self, q: &Query, budget: Option<usize>) -> Node {
+        if self.opts.narrow {
+            self.narrow();
+        }
+        // The join is rebuilt until a pass leaves every answer it read unchanged.
+        let mut any = self.join(q);
+        loop {
+            let read = self.bits.clone();
+            if self.settle() == 0 && read == self.bits && self.dirty.is_empty() {
+                // A join may have read further record bits; one more pass covers them.
+                let again = self.join(q);
+                if again == any && read == self.bits && self.dirty.is_empty() {
+                    break;
+                }
+                any = again;
+                continue;
+            }
+            any = self.join(q);
+        }
+        let r = self.project(any, budget);
+        let h = route::admitted(&mut self.bdd, self.net, budget);
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
         self.stats.peak = self.bdd.peak;
@@ -1173,6 +1201,38 @@ impl<'a> Ask<'a> {
                 tight.push(c);
             }
             eprintln!("trace tight solutions={} admitted={:e}", route::graph(&self.bdd, sol).len(), self.bdd.density(h));
+            // Distinct stable record tuples, over every record bit, the bits read, and the
+            // key bits: the environment projected away, counted over the record variables.
+            let envs = self.bdd.cube(&(0..self.net.env).map(|v| (v, true)).collect::<Vec<_>>());
+            let tuples = self.bdd.exists(sol, envs);
+            let mut key = vec![false; width];
+            key[0] = true;
+            for &i in &self.key {
+                key[i] = true;
+            }
+            let read: Vec<Vec<bool>> = (0..n as usize).map(|b| (0..width).map(|i| key[i] || self.bits[self.read[b]][i]).collect()).collect();
+            let count = |bdd: &mut Bdd, f: Node, keep: &dyn Fn(u32, usize) -> bool| {
+                let drop: Vec<(u32, bool)> = (1..=n).flat_map(|b| (0..width).filter(move |&i| !keep(b, i)).map(move |i| (ROUTE + BLOCKS * i as u32 + b, true))).collect();
+                let kept = n as usize * width - drop.len();
+                let c = bdd.cube(&drop);
+                let g = bdd.exists(f, c);
+                bdd.density(g) * (kept as f64).exp2()
+            };
+            let all = count(&mut self.bdd, tuples, &|_, _| true);
+            let rd = count(&mut self.bdd, tuples, &|b, i| read[b as usize - 1][i]);
+            let ky = count(&mut self.bdd, tuples, &|_, i| key[i]);
+            eprintln!("trace tight tuples all={all} read={rd} key={ky} blocks={n} width={width}");
+            if std::env::var("HYBRID_TIGHT").as_deref() == Ok("key") {
+                // Variant: per cut router, only the keys it holds in some stable state, the
+                // environment and the other bits projected away (an environment-independent
+                // candidate set).
+                let nonkey: Vec<usize> = (1..width).filter(|i| !key[*i]).collect();
+                for (b, c) in tight.iter_mut().enumerate() {
+                    let drop = self.cube(b as u32 + 1, nonkey.iter().copied());
+                    let e = self.bdd.exists(*c, envs);
+                    *c = self.bdd.exists(e, drop);
+                }
+            }
             self.reached = tight;
             self.cares.clear();
             let (mut before, mut after, mut free) = (0, 0, 0);
@@ -1218,6 +1278,8 @@ impl<'a> Ask<'a> {
             }
             let sizes: usize = self.value.iter().map(|&f| route::graph(&self.bdd, f).len()).sum();
             eprintln!("trace tight again ms={} made={} answers={sizes} goals={}", t.elapsed().as_millis(), self.bdd.size() - made, self.goals.len());
+            let second = self.project(any, budget);
+            eprintln!("trace tight same={} ms={}", second == r, t.elapsed().as_millis());
         }
         let all = (self.key.len() as f64).exp2();
         for g in 0..self.goals.len() {

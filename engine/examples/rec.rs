@@ -27,6 +27,7 @@ fn main() {
     let parse_ms = start.elapsed().as_secs_f64() * 1e3;
     let worse = plan.worse.iter().filter(|&&w| w).count();
     let cut = plan.cut.iter().filter(|&&c| c).count();
+    println!("# cuts {}", (0..net.routers).filter(|&v| plan.cut[v]).map(|v| v.to_string()).collect::<Vec<_>>().join(" "));
     println!("# plan routers={} edges={} worsening={worse} cut={cut} width={} env={} setup_ms={parse_ms:.1}", net.routers, net.edges.len(), net.schema.width, net.env);
     for q in net.queries.iter().filter(|q| args.get(4).is_none_or(|n| *n == q.name)) {
         let t = Instant::now();
@@ -49,6 +50,16 @@ fn main() {
             "decide" if q.no => println!("{}\t{kind}\tdecide\tskip\t-\t-\t0", q.name),
             "decide" => {
                 let (w, st) = rec::decide(&net, &plan, q, budget, directed);
+                // `REC_KEYS=1`: the key of every cut router in the witness, for candidate
+                // generation (`pilot/candidates.py`).
+                if let (Some(w), true) = (&w, std::env::var("REC_KEYS").is_ok()) {
+                    let sch = &net.schema;
+                    for v in (0..net.routers).filter(|&v| plan.cut[v]) {
+                        let r = &w.state[v];
+                        let vals: Vec<String> = sch.key.iter().map(|&(f, _)| (0..sch.widths[f]).map(|i| (r[sch.bit(f, i)] as u64) << i).sum::<u64>().to_string()).collect();
+                        println!("key\t{v}\t{}", if r[0] { vals.join(" ") } else { "none".into() });
+                    }
+                }
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 println!(
                     "{}\t{kind}\tdecide\t{}\t-\t-\t{ms:.1}\trelevant={} live={} goal_nodes={} wires={} cnf_vars={} cnf_clauses={} solver_ms={:.1} peak={} ms={:.1}/{:.1}",

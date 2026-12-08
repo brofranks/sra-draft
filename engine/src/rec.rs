@@ -522,7 +522,7 @@ fn cyclic(net: &Net, comp: &[usize]) -> bool {
     comp.len() > 1 || net.edges.iter().any(|e| e.src == comp[0] && e.dst == comp[0])
 }
 
-fn query<A: Alg>(a: &mut A, net: &Net, q: &Query, state: &[Vec<A::T>]) -> A::T {
+pub fn query<A: Alg>(a: &mut A, net: &Net, q: &Query, state: &[Vec<A::T>]) -> A::T {
     let mut any = a.konst(false);
     for term in &q.dnf {
         let mut all = a.konst(true);

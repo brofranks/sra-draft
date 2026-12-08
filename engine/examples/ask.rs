@@ -28,6 +28,17 @@ fn run() {
     for q in net.queries.iter().filter(|q| args.get(3).is_none_or(|n| *n == q.name)) {
         let t = Instant::now();
         let mut a = Ask::new(&net, &plan, opts, budget);
+        // `HYBRID_KEYS=FILE`: proved-complete candidate keys per cut router.
+        if let Ok(path) = std::env::var("HYBRID_KEYS") {
+            let mut keys: std::collections::BTreeMap<usize, Vec<Vec<u64>>> = Default::default();
+            for l in std::fs::read_to_string(&path).expect("keys must be readable").lines() {
+                let w: Vec<u64> = l.split_whitespace().map(|x| x.parse().expect("number")).collect();
+                keys.entry(w[0] as usize).or_default().push(w[1..].to_vec());
+            }
+            for v in (0..net.routers).filter(|&v| plan.cut[v]) {
+                a.candidates(v, keys.get(&v).map_or(&[][..], |k| &k[..]));
+            }
+        }
         let set = if opts.joint { a.joint(q, budget) } else { a.query(q, budget) };
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let (count, hash) = rec::summary(&a.bdd, set, net.env);
