@@ -176,6 +176,8 @@ pub struct Ask<'a> {
     /// the care set per set of residual records a function mentions.
     reached: Vec<Node>,
     cares: HashMap<Vec<u32>, Node>,
+    /// Per two residual records (their blocks), the pairs of keys they can hold together.
+    pairs: Vec<(u32, u32, Node)>,
     /// The routes any router can hold, over block 0, that `reached` was built from.
     routes: Node,
     /// Under `bits`: the predicate of the one goal per router, and per goal the relation
@@ -277,7 +279,7 @@ impl<'a> Ask<'a> {
             let e = Bdds(&mut bdd).xnor(x[i], k);
             keyp = bdd.and(keyp, e);
         }
-        Ask { bdd, net, opts, x, key, out, born, guess, care: h, cube, reached, cares: HashMap::new(), routes, keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], marks: 0, base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, care: h, cube, reached, cares: HashMap::new(), pairs: Vec::new(), routes, keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], marks: 0, base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
     }
 
     /// Charges the time and nodes since the last call to the current phase and enters
@@ -627,6 +629,8 @@ impl<'a> Ask<'a> {
             return c;
         }
         let c = blocks.iter().fold(self.care, |c, &b| self.bdd.and(c, self.reached[b as usize - 1]));
+        let both = self.pairs.iter().filter(|(a, b, _)| blocks.contains(a) && blocks.contains(b)).map(|p| p.2).collect::<Vec<_>>();
+        let c = both.into_iter().fold(c, |c, p| self.bdd.and(c, p));
         self.cares.insert(blocks, c);
         c
     }
@@ -1093,6 +1097,7 @@ impl<'a> Ask<'a> {
         let s = &self.net.schema;
         let mut factors = any;
         factors.extend(self.reached.clone());
+        factors.extend(self.pairs.iter().map(|p| p.2));
         if !self.opts.bucket {
             factors = vec![factors.iter().fold(TRUE, |f, &g| self.bdd.and(f, g))];
         }
@@ -1199,6 +1204,33 @@ impl<'a> Ask<'a> {
             any = self.bdd.or(any, all);
         }
         self.reached[b] = self.bdd.and(self.reached[b], any);
+    }
+
+    /// Restricts cut routers `v` and `w`'s residual records to the pairs `list` of keys
+    /// (`None` for no route). Exact when every stable state of every admitted environment
+    /// keeps the two inside the list (`pilot/pairs.py` proves it by search).
+    pub fn pairs(&mut self, v: usize, w: usize, list: &[[Option<Vec<u64>>; 2]]) {
+        assert!(self.opts.reach, "key pairs refine the `reach` factors");
+        let s = &self.net.schema;
+        let blocks = [v, w].map(|v| self.guess[..v].iter().flatten().count() as u32 + 1);
+        let mut any = FALSE;
+        for pair in list {
+            let mut all = TRUE;
+            for (&b, k) in blocks.iter().zip(pair) {
+                let r = route::vars(&mut self.bdd, s, b);
+                let Some(k) = k else {
+                    all = self.bdd.diff(all, r[0]);
+                    continue;
+                };
+                for (&(f, _), &val) in s.key.iter().zip(k) {
+                    let t = route::test(&mut Bdds(&mut self.bdd), s, &r, &crate::net::Test::Cmp(f, crate::net::Cmp::Eq, val));
+                    all = self.bdd.and(all, t);
+                }
+                all = self.bdd.and(all, r[0]);
+            }
+            any = self.bdd.or(any, all);
+        }
+        self.pairs.push((blocks[0], blocks[1], any));
     }
 
     pub fn query(&mut self, q: &Query, budget: Option<usize>) -> Node {

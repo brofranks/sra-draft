@@ -24,7 +24,8 @@ use hybrid_search::net::Net;
 use hybrid_search::rec::{self, Plan};
 
 /// A fresh table, with the candidate keys of `HYBRID_KEYS=FILE` (proved complete per cut
-/// router) when set.
+/// router) when set, and the key pairs of `HYBRID_PAIRS=FILE` (proved complete per two cut
+/// routers, `v w : key ; key` with `-` for no route).
 fn fresh<'a>(net: &'a Net, plan: &Plan, opts: Opts, budget: Option<usize>, keys: &str) -> Ask<'a> {
     let mut a = Ask::new(net, plan, opts, budget);
     if let Ok(path) = std::env::var(keys) {
@@ -35,6 +36,18 @@ fn fresh<'a>(net: &'a Net, plan: &Plan, opts: Opts, budget: Option<usize>, keys:
         }
         for v in (0..net.routers).filter(|&v| plan.cut[v]) {
             a.candidates(v, keys.get(&v).map_or(&[][..], |k| &k[..]));
+        }
+    }
+    if let Ok(path) = std::env::var("HYBRID_PAIRS") {
+        let mut pairs: std::collections::BTreeMap<(usize, usize), Vec<[Option<Vec<u64>>; 2]>> = Default::default();
+        for l in std::fs::read_to_string(&path).expect("pairs must be readable").lines() {
+            let (at, held) = l.split_once(" : ").expect("`v w : key ; key`");
+            let at: Vec<usize> = at.split_whitespace().map(|x| x.parse().expect("router")).collect();
+            let mut held = held.split(';').map(|k| (k.trim() != "-").then(|| k.split_whitespace().map(|x| x.parse().expect("number")).collect()));
+            pairs.entry((at[0], at[1])).or_default().push([held.next().unwrap(), held.next().unwrap()]);
+        }
+        for ((v, w), list) in pairs {
+            a.pairs(v, w, &list);
         }
     }
     a
