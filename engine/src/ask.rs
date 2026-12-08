@@ -94,6 +94,9 @@ pub struct Opts {
     /// Under `min` and `bits`, the relations a router's goal builds from its offers are
     /// simplified against the care set as they are built.
     pub mid: bool,
+    /// Under `min`, a residual record outside the routes any router can hold is outside
+    /// the care set: it never equals a selected route.
+    pub reach: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -219,7 +222,7 @@ impl<'a> Ask<'a> {
             }
         }
         let mut base = 1;
-        let guess = (0..net.routers)
+        let guess: Vec<Option<Vec<Node>>> = (0..net.routers)
             .map(|v| {
                 cut[v].then(|| {
                     base += 1;
@@ -227,6 +230,16 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
+        let mut h = h;
+        if opts.reach {
+            let held = rec::reach(&mut bdd, net);
+            for (b, g) in guess.iter().flatten().enumerate() {
+                let there = bdd.relabel(held, &|v| if v >= ROUTE { v + b as u32 + 1 } else { v });
+                let ng = bdd.not(g[0]);
+                let ok = bdd.or(ng, there);
+                h = bdd.and(h, ok);
+            }
+        }
         let mut keyp = x[0];
         for &i in &key {
             let k = bdd.lit(ROUTE + BLOCKS * i as u32 + base, true);
@@ -913,6 +926,9 @@ impl<'a> Ask<'a> {
         }
         let was = self.enter(2);
         let s = &self.net.schema;
+        if self.opts.reach && !self.read.is_empty() {
+            any = self.bdd.and(any, self.care);
+        }
         for c in self.read.clone() {
             let b = self.guess.iter().take(c + 1).filter(|g| g.is_some()).count() as u32;
             let gs = self.cube(b, 0..s.width as usize);
@@ -924,6 +940,19 @@ impl<'a> Ask<'a> {
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
         self.stats.peak = self.bdd.peak;
+        if self.trace {
+            // The largest answers: router, nodes, environment bits, and route blocks read.
+            let mut big: Vec<(usize, usize)> = (0..self.goals.len()).map(|g| (route::graph(&self.bdd, self.value[g]).len(), g)).collect();
+            big.sort_unstable_by(|a, b| b.cmp(a));
+            for &(n, g) in big.iter().take(8) {
+                let sup = self.bdd.support(self.value[g]);
+                let mut blocks: Vec<u32> = sup.iter().filter(|&&x| x >= ROUTE).map(|&x| (x - ROUTE) % BLOCKS).collect();
+                blocks.sort_unstable();
+                blocks.dedup();
+                let held: Vec<(usize, usize)> = self.held[g].iter().map(|&(j, a)| (j, route::graph(&self.bdd, a).len())).collect();
+                eprintln!("trace big router={} nodes={n} env={} blocks={blocks:?} bits={held:?}", self.goals[g].0, sup.iter().filter(|&&x| x < ROUTE).count());
+            }
+        }
         let all = (self.key.len() as f64).exp2();
         for g in 0..self.goals.len() {
             let k = self.bdd.density(self.keys[g]) * all;

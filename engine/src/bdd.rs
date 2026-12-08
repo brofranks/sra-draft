@@ -96,6 +96,8 @@ pub struct Bdd {
     pub kept: usize,
     pub compactions: usize,
     pub memo_clears: usize,
+    /// Per care set and variable, the set with its variables above that one quantified.
+    below: std::collections::HashMap<(Node, u32), Node>,
 }
 
 impl Default for Bdd {
@@ -108,6 +110,7 @@ impl Default for Bdd {
             kept: 2,
             compactions: 0,
             memo_clears: 0,
+            below: Default::default(),
         }
     }
 }
@@ -131,6 +134,7 @@ impl Bdd {
     /// Keeps only the nodes reachable from `roots`, and returns the new node of each old one
     /// (dead nodes map to `FALSE`). Every node held outside the store must be remapped.
     pub fn compact(&mut self, roots: &[Node]) -> Vec<Node> {
+        self.below.clear();
         let mut live = vec![false; self.nodes.len()];
         let mut stack = roots.to_vec();
         while let Some(f) = stack.pop() {
@@ -317,6 +321,22 @@ impl Bdd {
         n
     }
 
+    /// `care` with its variables above `v` quantified. A care set over many variables is
+    /// consulted at the few a small function tests, so the walk between them is kept.
+    fn skip(&mut self, care: Node, v: u32) -> Node {
+        if self.var_of(care) >= v {
+            return care;
+        }
+        if let Some(&c) = self.below.get(&(care, v)) {
+            return c;
+        }
+        let (_, cl, ch) = self.nodes[care as usize];
+        let c = self.or(cl, ch);
+        let c = self.skip(c, v);
+        self.below.insert((care, v), c);
+        c
+    }
+
     /// A function that agrees with `f` wherever `care` holds, chosen small: where one
     /// branch of a decision lies outside `care`, the other branch stands for both.
     pub fn simplify(&mut self, f: Node, care: Node) -> Node {
@@ -331,8 +351,7 @@ impl Bdd {
         }
         let (v, lo, hi) = self.nodes[f as usize];
         let n = if self.var_of(care) < v {
-            let (_, cl, ch) = self.nodes[care as usize];
-            let c = self.or(cl, ch);
+            let c = self.skip(care, v);
             self.simplify(f, c)
         } else {
             match self.split(care, v) {
@@ -363,8 +382,8 @@ impl Bdd {
         }
         let v = self.var_of(a).min(self.var_of(b));
         let same = if self.var_of(care) < v {
-            let (_, cl, ch) = self.nodes[care as usize];
-            self.agree(a, b, cl) && self.agree(a, b, ch)
+            let c = self.skip(care, v);
+            self.agree(a, b, c)
         } else {
             let ((al, ah), (bl, bh), (cl, ch)) = (self.split(a, v), self.split(b, v), self.split(care, v));
             self.agree(al, bl, cl) && self.agree(ah, bh, ch)

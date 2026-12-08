@@ -1,0 +1,5 @@
+gr 8 - 3 ask 1024
+gr 8 - 3 project 1024
+ft 2 - 3 ask 8 10 12
+ft 2 - 3 project 8 10 12
+gr 8 odd 3 ask 16 32
