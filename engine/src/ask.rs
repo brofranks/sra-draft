@@ -78,6 +78,12 @@ pub struct Opts {
     /// over the routes of the routers it reads, and each router's route is replaced by its
     /// selection function over its offers. Every cycle is cut, worsening or not.
     pub joint: bool,
+    /// A join whose key is eliminated next is one conjoin-and-quantify pass.
+    pub prod: bool,
+    /// The admitted environments are a care set, in place of `care`: origins and goal
+    /// answers are any small function that is right inside it. Every step is pointwise in
+    /// the environment, so what an answer says outside the set never reaches inside.
+    pub min: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -133,6 +139,8 @@ pub struct Ask<'a> {
     bits: Vec<Vec<bool>>,
     /// The first block free for keys.
     base: u32,
+    /// The environments answers must be right in.
+    care: Node,
     /// Tabled goals, their current answers, the goals that read each, and those to redo.
     index: HashMap<(usize, Node), usize>,
     goals: Vec<(usize, Node)>,
@@ -163,13 +171,13 @@ impl<'a> Ask<'a> {
         let x = route::vars(&mut bdd, s, 0);
         let key = s.key.iter().flat_map(|&(f, _)| (0..s.widths[f]).map(move |i| s.bit(f, i))).collect();
         let out = net.edges.iter().map(|e| route::transfer(&mut Bdds(&mut bdd), s, &x, &e.cases)).collect();
-        let h = if opts.care { route::admitted(&mut bdd, net, budget) } else { TRUE };
+        let h = if opts.care || opts.min { route::admitted(&mut bdd, net, budget) } else { TRUE };
         let born = net
             .origins
             .iter()
             .map(|o| {
                 let mut r = route::origin(&mut Bdds(&mut bdd), s, o);
-                r.iter_mut().for_each(|b| *b = bdd.and(*b, h));
+                r.iter_mut().for_each(|b| *b = if opts.min { bdd.simplify(*b, h) } else { bdd.and(*b, h) });
                 r
             })
             .collect();
@@ -199,7 +207,7 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
-        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, care: h, read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
     }
 
     /// Charges the time and nodes since the last call to the current phase and enters
@@ -440,6 +448,7 @@ impl<'a> Ask<'a> {
         self.enter(was);
         self.stats.terms = self.stats.terms.max(terms.len());
         let mut any = FALSE;
+        let ks = self.cube(block, self.key.clone().into_iter());
         for (case, rel) in terms {
             let goal = self.rename(case, &[block], &[self.base]);
             let was = self.enter(7);
@@ -456,12 +465,14 @@ impl<'a> Ask<'a> {
             let r = self.table(v, goal, keys);
             let r = self.rename(r, &[self.base], &[block]);
             let was = self.enter(5);
-            let r = self.bdd.and(r, rel);
+            let r = if self.opts.prod { self.bdd.and_exists(r, rel, ks) } else { self.bdd.and(r, rel) };
             any = self.bdd.or(any, r);
             self.enter(was);
         }
+        if self.opts.prod {
+            return any;
+        }
         let was = self.enter(1);
-        let ks = self.cube(block, self.key.clone().into_iter());
         let r = self.bdd.exists(any, ks);
         self.enter(was);
         r
@@ -476,8 +487,13 @@ impl<'a> Ask<'a> {
         }
         self.stack.push(g);
         self.stats.depth = self.stats.depth.max(self.stack.len());
-        let r = self.body(v, p);
+        let mut r = self.body(v, p);
         self.stack.pop();
+        if self.opts.min {
+            // Answers that agree inside the care set are the same answer.
+            let d = self.bdd.xor(r, self.value[g]);
+            r = if self.bdd.and(d, self.care) == FALSE { self.value[g] } else { self.bdd.simplify(r, self.care) };
+        }
         if r != self.value[g] {
             self.value[g] = r;
             for i in 0..self.readers[g].len() {
@@ -606,9 +622,8 @@ impl<'a> Ask<'a> {
             let high = self.key(BLOCKS - 2);
             let moved = self.rename(all, &[block], &[BLOCKS - 2]);
             let over = route::better(&mut Bdds(&mut self.bdd), s, &high, &k);
-            let pairs = self.bdd.and(moved, over);
             let hs = self.cube(BLOCKS - 2, self.key.clone().into_iter());
-            let above = self.bdd.exists(pairs, hs);
+            let above = self.bdd.and_exists(moved, over, hs);
             self.enter(5);
             let (mut any, mut tied) = (FALSE, above);
             for i in 0..n {

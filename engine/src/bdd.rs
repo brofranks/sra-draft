@@ -64,6 +64,9 @@ enum Op {
     Diff,
     Exists,
     Restrict(bool),
+    /// Conjunction with the variables of a cube quantified.
+    Prod(Node),
+    Simplify,
 }
 
 /// The largest number of memo slots. A slot holds one result and is overwritten by the next
@@ -309,6 +312,81 @@ impl Bdd {
             self.mk(v, l, h)
         };
         self.remember((Op::Exists, f, vars), n);
+        n
+    }
+
+    /// A function that agrees with `f` wherever `care` holds, chosen small: where one
+    /// branch of a decision lies outside `care`, the other branch stands for both.
+    pub fn simplify(&mut self, f: Node, care: Node) -> Node {
+        if care == FALSE {
+            return FALSE;
+        }
+        if f <= TRUE || care == TRUE {
+            return f;
+        }
+        if let Some(n) = self.recall((Op::Simplify, f, care)) {
+            return n;
+        }
+        let (v, lo, hi) = self.nodes[f as usize];
+        let n = if self.var_of(care) < v {
+            let (_, cl, ch) = self.nodes[care as usize];
+            let c = self.or(cl, ch);
+            self.simplify(f, c)
+        } else {
+            match self.split(care, v) {
+                (FALSE, ch) => self.simplify(hi, ch),
+                (cl, FALSE) => self.simplify(lo, cl),
+                (cl, ch) => {
+                    let l = self.simplify(lo, cl);
+                    let h = self.simplify(hi, ch);
+                    self.mk(v, l, h)
+                }
+            }
+        };
+        self.remember((Op::Simplify, f, care), n);
+        n
+    }
+
+    /// `exists vars. a and b` in one pass, without building the conjunction.
+    pub fn and_exists(&mut self, a: Node, b: Node, vars: Node) -> Node {
+        if a == FALSE || b == FALSE {
+            return FALSE;
+        }
+        let v = self.var_of(a).min(self.var_of(b));
+        let mut vars = vars;
+        while vars != TRUE && self.var_of(vars) < v {
+            vars = self.nodes[vars as usize].2;
+        }
+        if vars == TRUE {
+            return self.and(a, b);
+        }
+        if a == TRUE || a == b {
+            return self.exists(b, vars);
+        }
+        if b == TRUE {
+            return self.exists(a, vars);
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        if let Some(n) = self.recall((Op::Prod(vars), a, b)) {
+            return n;
+        }
+        let (al, ah) = self.split(a, v);
+        let (bl, bh) = self.split(b, v);
+        let n = if self.var_of(vars) == v {
+            let rest = self.nodes[vars as usize].2;
+            match self.and_exists(al, bl, rest) {
+                TRUE => TRUE,
+                l => {
+                    let h = self.and_exists(ah, bh, rest);
+                    self.or(l, h)
+                }
+            }
+        } else {
+            let l = self.and_exists(al, bl, vars);
+            let h = self.and_exists(ah, bh, vars);
+            self.mk(v, l, h)
+        };
+        self.remember((Op::Prod(vars), a, b), n);
         n
     }
 

@@ -11,6 +11,7 @@ g ft 2 2 "$d/ft2.spec"; g ft 4 2 "$d/ft4f.spec" fixed
 g adv 2 2 "$d/adv2.spec"; g mesh 3 2 "$d/mesh3.spec"
 g apart 2 2 "$d/apart2o.spec" odd; g chain 3 2 "$d/chain3.spec"; g chain 2 2 "$d/chain2o.spec" odd
 g clique 4 2 "$d/clique4.spec"; g backup 4 2 "$d/backup4.spec"
+for k in id inc reset diamond fanin corr; do g syn 2 1 "$d/syn-$k.spec" $k 3; done
 cp pilot/specs/*.spec "$d/"
 for f in "$d"/*.spec; do
     timeout 280 python3 pilot/ask-check.py "$@" "$f" > "$f.check" 2>&1 &
