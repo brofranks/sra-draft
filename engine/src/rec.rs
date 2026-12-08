@@ -428,7 +428,7 @@ pub fn goals(net: &Net, plan: &Plan, q: &Query, bdd: &mut Bdd, need: Need, floor
         .iter()
         .map(|&u| {
             let mut r = vec![false; s.width as usize];
-            bdd.support(u).into_iter().filter(|&v| v >= ROUTE).for_each(|v| r[((v - ROUTE) / BLOCKS) as usize] = true);
+            bdd.support(u).into_iter().filter(|&v| route::env_at(v).is_none()).for_each(|v| r[((v - ROUTE) / BLOCKS) as usize] = true);
             r
         })
         .collect();
@@ -853,7 +853,7 @@ pub fn summary(bdd: &Bdd, f: Node, env: u32) -> (f64, Option<u64>) {
     }
     let mut h: u64 = 0xcbf29ce484222325;
     for x in 0u64..1 << env {
-        if bdd.eval(f, |v| x >> v & 1 == 1) {
+        if bdd.eval(f, |v| x >> route::bit(v) & 1 == 1) {
             for b in x.to_le_bytes() {
                 h ^= b as u64;
                 h = h.wrapping_mul(0x100000001b3);

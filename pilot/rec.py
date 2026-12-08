@@ -15,9 +15,10 @@ community bits, and, where stated, symbolic path-length or membership bits):
   clique N   N routers pairwise connected, each preferring routes through others when a
              community is set; AS membership bits prevent loops.
   backup N   A primary route and an N-router backup branch with symbolic communities.
-  gr N       A Gao-Rexford AS hierarchy (see `gr`); `odd` adds peer-preferring ASes.
+  gr N       A Gao-Rexford AS hierarchy (see `gr`); `odd` adds peer-preferring ASes, and
+             `bg=M` appends M background ASes.
   ft K       A BGP fat-tree with symbolic link failures (see `ft`); `fixed` keeps links up.
-  syn N      `rec.py syn N COMM OUT KIND W`: synthetic growth families (see `syn`).
+  syn N      `rec.py syn N COMM OUT KIND W [free]`: synthetic growth families (see `syn`).
 With `odd`, apart and chain add a three-router BAD GADGET whose flip depends on a community,
 so some environments have no stable state.
 """
@@ -223,14 +224,15 @@ def backup(o, n, comm):
     o.add(f'query nobackup no {q}{{lp=200}}')
 
 
-def gr(o, n, comm, odd=False):
+def gr(o, n, comm, odd=False, extra=0):
     """A Gao-Rexford AS hierarchy: three peering tier-1 ASes, then each AS buys transit
     from two earlier ASes, with occasional peering. External advertisements at the last
     ASes carry symbolic communities (0: prepend twice upstream, 1: no export to peers),
     symbolic path length, and membership of tier-1 AS 0. Tier-1 ASes are tracked:
     they drop paths that contain them and mark the paths they forward. With `odd`, every
     50th AS (from AS 6) prefers routes from peers over customer routes (local preference 250), a
-    common misconfiguration whose peer edges are no longer worsening."""
+    common misconfiguration whose peer edges are no longer worsening. `extra` appends that
+    many ASes after the origins: a background that leaves origins and queries in place."""
     n = max(n, 4)
     # Small instances keep one origin, so that the references can enumerate them.
     origins = 1 if n < 10 else 4
@@ -238,10 +240,10 @@ def gr(o, n, comm, odd=False):
     t = 3
     o.head = (f'fields lp:8 len:6 comm:{max(comm, 2)} seen:{t}', 'key -lp +len')
     comm = max(comm, 2)
-    rs = [o.router() for _ in range(n)]
+    rs = [o.router() for _ in range(n + extra)]
     rel = []
     x = 12345
-    for i in range(n):
+    for i in range(n + extra):
         if i < t:
             rel += [(i, j, 'peer') for j in range(i)]
             continue
@@ -277,7 +279,7 @@ def gr(o, n, comm, odd=False):
                 o.add('case seen.0 : drop')
             o.add(f'case true : lp=50 len+=1{mark(v)}')
 
-    for r in rs[max(t + 1, n - origins):]:
+    for r in rs[max(t + 1, n - origins):n]:
         av = o.bit(True)
         cb = o.bits(comm)
         lb = o.bits(2)
@@ -349,10 +351,11 @@ def ft(o, k, comm, fixed=False):
     o.add(f'query local some {tor[0][-1]}{{len<3}} !{far}{{}}')
 
 
-def syn(o, n, comm, kind, w):
+def syn(o, n, comm, kind, w, free=False):
     """Synthetic families that isolate one source of growth, over a key of two W-bit fields
     (local preference, then path length). Every advertisement has a symbolic availability
-    bit, two symbolic low bits of preference and of length, and COMM symbolic communities.
+    bit, two symbolic low bits of preference and of length (with `free`, every bit of both),
+    and COMM symbolic communities.
       id, inc, reset  A line of N routers, each with its own advertisement competing with the
                       route from its predecessor; edges keep the route (id), lengthen it (inc,
                       routes overflowing W bits are dropped), or set preference to the top
@@ -364,7 +367,7 @@ def syn(o, n, comm, kind, w):
                       pairs, so offers are correlated."""
     o.lenw = w
     o.head = (f'fields lp:{w} len:{w} comm:{comm}', 'key -lp +len')
-    low = min(w, 2)
+    low = w if free else min(w, 2)
 
     def ad(r, shared=None):
         av = o.bit(True)
@@ -420,9 +423,9 @@ def main():
     elif fam == 'chain': gadgets(o, size, comm, odd, True)
     elif fam == 'clique': clique(o, size, comm)
     elif fam == 'backup': backup(o, size, comm)
-    elif fam == 'gr': gr(o, size, comm, odd)
+    elif fam == 'gr': gr(o, size, comm, odd, next((int(a[3:]) for a in sys.argv[5:] if a.startswith('bg=')), 0))
     elif fam == 'ft': ft(o, size, comm, 'fixed' in sys.argv[5:])
-    elif fam == 'syn': syn(o, size, comm, sys.argv[5], int(sys.argv[6]))
+    elif fam == 'syn': syn(o, size, comm, sys.argv[5], int(sys.argv[6]), 'free' in sys.argv[7:])
     else: raise SystemExit(f'unknown family {fam}')
     with open(out, 'w') as f:
         f.write(f'# {" ".join(sys.argv[1:4] + sys.argv[5:])}\n')

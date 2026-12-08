@@ -48,7 +48,7 @@ pub enum Cmp {
 }
 
 /// A literal over the environment and the tested route.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Test {
     Env(u32, bool),
     Bit(usize, u32, bool),
@@ -58,14 +58,14 @@ pub enum Test {
 /// A disjunction of conjunctions.
 pub type Guard = Vec<Vec<Test>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Upd {
     Set(usize, u64),
     Add(usize, u64),
     Bit(usize, u32, bool),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Case {
     pub guard: Guard,
     /// `None` drops the route.
@@ -80,13 +80,13 @@ pub struct Edge {
 }
 
 /// One input bit of an origin route.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Val {
     Const(bool),
     Env(u32, bool),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Origin {
     pub router: usize,
     pub guard: Guard,
@@ -110,7 +110,7 @@ pub struct Query {
 }
 
 /// Field layout. A record is a valid bit followed by every field's bits, LSB first.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schema {
     pub names: Vec<String>,
     pub widths: Vec<u32>,

@@ -129,6 +129,8 @@ pub struct Stats {
     pub peak: usize,
     /// Recomputed goals after an answer they read changed, and key blocks split off.
     pub redo: usize,
+    /// Recomputed goals whose answer did not change.
+    pub same: usize,
     /// Times a goal was asked about more keys.
     pub grown: usize,
     pub split: usize,
@@ -160,16 +162,22 @@ pub struct Ask<'a> {
     /// Per cut router, its residual record; and the cut routers.
     guess: Vec<Option<Vec<Node>>>,
     read: Vec<usize>,
-    /// Per router, the bits of its residual record some goal has read.
+    /// Per router, the bits of its residual record some goal has read, and their number.
     bits: Vec<Vec<bool>>,
+    marks: usize,
     /// The first block free for keys.
     base: u32,
     /// The environments answers must be right in.
     care: Node,
+    /// With `HYBRID_CUBE` (literals `eN`, `!eN`), the environments asked about: answers
+    /// are computed within the cube only, as a part of a search or a split would ask.
+    cube: Node,
     /// Under `reach`, per residual record, that it is a route some router can hold, and
     /// the care set per set of residual records a function mentions.
     reached: Vec<Node>,
     cares: HashMap<Vec<u32>, Node>,
+    /// The routes any router can hold, over block 0, that `reached` was built from.
+    routes: Node,
     /// Under `bits`: the predicate of the one goal per router, and per goal the relation
     /// in which each offer wins, the keys it was last answered at, and the attribute bits
     /// asked of it with their answers.
@@ -205,12 +213,19 @@ pub struct Ask<'a> {
 
 impl<'a> Ask<'a> {
     pub fn new(net: &'a Net, plan: &Plan, opts: Opts, budget: Option<usize>) -> Self {
+        Self::over(Bdd::default(), net, plan, opts, budget)
+    }
+
+    /// An empty table over store `bdd`, whose nodes stay valid.
+    fn over(mut bdd: Bdd, net: &'a Net, plan: &Plan, opts: Opts, budget: Option<usize>) -> Self {
         let s = &net.schema;
-        let mut bdd = Bdd::default();
         let x = route::vars(&mut bdd, s, 0);
         let key: Vec<usize> = s.key.iter().flat_map(|&(f, _)| (0..s.widths[f]).map(move |i| s.bit(f, i))).collect();
         let out = net.edges.iter().map(|e| route::transfer(&mut Bdds(&mut bdd), s, &x, &e.cases)).collect();
+        let lits: Vec<(u32, bool)> = std::env::var("HYBRID_CUBE").unwrap_or_default().split_whitespace().map(|l| l.strip_prefix('!').map_or((l, true), |r| (r, false))).map(|(l, b)| (route::level(l[1..].parse().expect("environment bit")), b)).collect();
+        let cube = bdd.cube(&lits);
         let h = if opts.care || opts.min { route::admitted(&mut bdd, net, budget) } else { TRUE };
+        let h = bdd.and(h, cube);
         let born = net
             .origins
             .iter()
@@ -247,10 +262,10 @@ impl<'a> Ask<'a> {
             })
             .collect();
         let mut reached = Vec::new();
+        let routes = if opts.reach { rec::reach(&mut bdd, net) } else { TRUE };
         if opts.reach {
-            let held = rec::reach(&mut bdd, net);
             for (b, g) in guess.iter().flatten().enumerate() {
-                let there = bdd.relabel(held, &|v| if v >= ROUTE { v + b as u32 + 1 } else { v });
+                let there = bdd.relabel(routes, &|v| if v >= ROUTE { v + b as u32 + 1 } else { v });
                 let ng = bdd.not(g[0]);
                 let ok = bdd.or(ng, there);
                 reached.push(ok);
@@ -262,7 +277,7 @@ impl<'a> Ask<'a> {
             let e = Bdds(&mut bdd).xnor(x[i], k);
             keyp = bdd.and(keyp, e);
         }
-        Ask { bdd, net, opts, x, key, out, born, guess, care: h, reached, cares: HashMap::new(), keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, care: h, cube, reached, cares: HashMap::new(), routes, keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], marks: 0, base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
     }
 
     /// Charges the time and nodes since the last call to the current phase and enters
@@ -350,13 +365,13 @@ impl<'a> Ask<'a> {
             return r;
         }
         let was = self.enter(3);
-        // One block moved past no other block of `p` keeps the variable order, so the
-        // nodes are relabeled in place.
+        // One block whose move keeps the order of the variables of `p` is relabeled in
+        // place.
         if let ([a], [b]) = (from, to) {
             let (a, b) = (*a, *b);
-            let between = |c: u32| c != a && c >= a.min(b) && c <= a.max(b);
-            if !self.bdd.support(p).into_iter().any(|v| v >= ROUTE && between((v - ROUTE) % BLOCKS)) {
-                let r = self.bdd.relabel(p, &|v| if v >= ROUTE && (v - ROUTE) % BLOCKS == a { v - a + b } else { v });
+            let moved = |v: u32| if v >= ROUTE && (v - ROUTE) % BLOCKS == a { v - a + b } else { v };
+            if self.bdd.support(p).windows(2).all(|w| moved(w[0]) < moved(w[1])) {
+                let r = self.bdd.relabel(p, &moved);
                 self.enter(was);
                 self.renamed.insert((p, from.to_vec(), to.to_vec()), r);
                 return r;
@@ -391,10 +406,17 @@ impl<'a> Ask<'a> {
         if let Some(g) = self.guess[v].clone() {
             for x in self.bdd.support(p) {
                 if x >= ROUTE && (x - ROUTE) % BLOCKS == 0 {
-                    self.bits[v][((x - ROUTE) / BLOCKS) as usize] = true;
+                    let i = ((x - ROUTE) / BLOCKS) as usize;
+                    self.marks += !self.bits[v][i] as usize;
+                    self.bits[v][i] = true;
                 }
             }
             return self.subst(p, 0, &g);
+        }
+        // Under `bits`, an upward-closed predicate is a goal of its own, the union over the
+        // offers, and needs no key relation.
+        if self.opts.bits && self.opts.up && self.closed(p) {
+            return self.table(v, p, TRUE);
         }
         if self.opts.pin || self.opts.bits {
             return self.selects(v, p);
@@ -494,7 +516,7 @@ impl<'a> Ask<'a> {
     fn joined(&mut self, v: usize, p: Node) -> Node {
         let p = self.bdd.and(p, self.x[0]);
         let used = self.blocks(p);
-        let block = (self.base + 1..BLOCKS - 2).find(|b| !used.contains(b)).expect("a free key block");
+        let block = (self.base + 1..route::PLACED).find(|b| !used.contains(b)).expect("a free key block");
         self.stats.keys += 1;
         self.stats.live = self.stats.live.max(used.len() + 1);
         let k = self.key(block);
@@ -863,7 +885,7 @@ impl<'a> Ask<'a> {
         }
         self.stack.push(g);
         self.stats.depth = self.stats.depth.max(self.stack.len());
-        let mut r = if self.opts.bits { self.keyed(v) } else { self.body(v, p) };
+        let mut r = if self.opts.bits && p == self.keyp { self.keyed(v) } else { self.body(v, p) };
         // The attribute bits asked of the router so far follow its key relation.
         let (mut moved, mut i) = (false, 0);
         while i < self.held[g].len() {
@@ -876,6 +898,9 @@ impl<'a> Ask<'a> {
         }
         self.stack.pop();
         r = self.kept(r, self.value[g]);
+        if r == self.value[g] && !moved {
+            self.stats.same += 1;
+        }
         if r != self.value[g] || moved {
             self.value[g] = r;
             for i in 0..self.readers[g].len() {
@@ -1093,9 +1118,67 @@ impl<'a> Ask<'a> {
             factors = rest;
         }
         let h = route::admitted(&mut self.bdd, self.net, budget);
+        let h = self.bdd.and(h, self.cube);
         let r = factors.iter().fold(h, |f, &g| self.bdd.and(f, g));
         self.enter(was);
         r
+    }
+
+    /// The number of tabled goals.
+    pub fn goals(&self) -> usize {
+        self.goals.len()
+    }
+
+    /// Replaces the network by `net`, an edit of it with the same routers, schema,
+    /// environment, and origins and edges in the same order (a removed edge is an edge
+    /// without cases), and answers again the goals the edit reaches. Returns how many
+    /// origins and edges differ and what became of the table: `kept`, or rebuilt because
+    /// the `cut` or the possible `routes` changed.
+    ///
+    /// The goals around a cycle of worsening edges have one fixpoint, because an answer at
+    /// a key reads only answers at better keys. So answering again from the previous
+    /// answers ends in the answers of a fresh table. The table is rebuilt when the cut
+    /// changes, and when a residual record can hold a route it could not before, about
+    /// which answers simplified within the previous routes say nothing.
+    pub fn edit(&mut self, net: &'a Net, plan: &Plan, budget: Option<usize>) -> (usize, &'static str) {
+        assert!(self.opts.bits, "an edit keeps the one goal per router of `bits`");
+        let old = self.net;
+        let shape = |n: &'a Net| (n.routers, n.env, &n.schema, &n.assume, &n.fail, &n.born, &n.into);
+        assert!(shape(old) == shape(net), "an edit keeps the network's shape");
+        let edges: Vec<usize> = (0..net.edges.len()).filter(|&k| old.edges[k].cases != net.edges[k].cases).collect();
+        let origins: Vec<usize> = (0..net.origins.len()).filter(|&o| old.origins[o] != net.origins[o]).collect();
+        let changed = edges.len() + origins.len();
+        let cut: Vec<bool> = self.guess.iter().map(|g| g.is_some()).collect();
+        let routes = if self.opts.reach { rec::reach(&mut self.bdd, net) } else { TRUE };
+        let grown = !self.reached.is_empty() && self.bdd.diff(routes, self.routes) != FALSE;
+        if cut != plan.cut || grown {
+            let bdd = std::mem::take(&mut self.bdd);
+            *self = Self::over(bdd, net, plan, self.opts, budget);
+            return (changed, if grown { "routes" } else { "cut" });
+        }
+        self.net = net;
+        self.enter(8);
+        let s = &net.schema;
+        let mut touched = vec![false; net.routers];
+        for &k in &edges {
+            self.out[k] = route::transfer(&mut Bdds(&mut self.bdd), s, &self.x, &net.edges[k].cases);
+            touched[net.edges[k].dst] = true;
+        }
+        for &o in &origins {
+            let mut r = route::origin(&mut Bdds(&mut self.bdd), s, &net.origins[o]);
+            for b in r.iter_mut() {
+                *b = if self.opts.min { self.bdd.simplify(*b, self.care) } else { self.bdd.and(*b, self.care) };
+            }
+            self.born[o] = r;
+            touched[net.origins[o].router] = true;
+        }
+        for g in 0..self.goals.len() {
+            if touched[self.goals[g].0] && self.queued.insert(g) {
+                self.dirty.push_back(g);
+            }
+        }
+        self.settle();
+        (changed, "kept")
     }
 
     /// Restricts cut router `v`'s residual record to no route or one of `keys` (values of
@@ -1125,11 +1208,11 @@ impl<'a> Ask<'a> {
         // The join is rebuilt until a pass leaves every answer it read unchanged.
         let mut any = self.join(q);
         loop {
-            let read = self.bits.clone();
-            if self.settle() == 0 && read == self.bits && self.dirty.is_empty() {
+            let read = self.marks;
+            if self.settle() == 0 && read == self.marks && self.dirty.is_empty() {
                 // A join may have read further record bits; one more pass covers them.
                 let again = self.join(q);
-                if again == any && read == self.bits && self.dirty.is_empty() {
+                if again == any && read == self.marks && self.dirty.is_empty() {
                     break;
                 }
                 any = again;
@@ -1139,6 +1222,7 @@ impl<'a> Ask<'a> {
         }
         let r = self.project(any, budget);
         let h = route::admitted(&mut self.bdd, self.net, budget);
+        let h = self.bdd.and(h, self.cube);
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
         self.stats.peak = self.bdd.peak;

@@ -9,6 +9,9 @@ over ranks is a hop-distance interval: `distance_leq` predicates of MonoSAT's th
 The failure budget is a pseudo-Boolean constraint over the link variables.
 
   rec_monosat.py SPEC BUDGET [QUERY]   prints name, kind, monosat, sat/unsat, milliseconds
+
+MonoSAT's solver is one per process and keeps every graph and constraint asserted so far,
+so time a query alone with QUERY: without it, each query also carries the earlier ones.
 """
 import re, sys, time
 from monosat import Graph, Var, Not, And, Or, Assert, AssertLessEqPB, Solve

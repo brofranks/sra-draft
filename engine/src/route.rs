@@ -11,11 +11,64 @@ use crate::net::{Case, Cmp, Guard, Net, Origin, Schema, Test, Upd, Val};
 
 /// Variable level of route bit 0 in predicates over routes. Bit `i` of the route in block
 /// `b` is at `ROUTE + BLOCKS * i + b`, so comparisons between the same bits of the routes
-/// and key parameters a predicate relates stay small.
+/// and key parameters a predicate relates stay small. Environment bits are below `ROUTE`
+/// unless [`place`] moves them.
 pub const ROUTE: u32 = 1 << 24;
 
 /// The number of route blocks: block 0 is the route a predicate is about.
-pub const BLOCKS: u32 = 4096;
+pub const BLOCKS: u32 = 8192;
+
+/// The first block given to placed environment bits; routes and keys use the blocks below.
+pub const PLACED: u32 = 4096;
+
+/// With [`place`], the level of each environment bit and the bit of each such level.
+static LEVELS: std::sync::OnceLock<(Vec<u32>, Mixed<u32, u32>)> = std::sync::OnceLock::new();
+
+/// Fixes the levels of the environment bits, once, before any predicate is built.
+///
+/// With `beside`, every environment bit that an origin binds to a key bit gets a level
+/// beside that bit's route variables, so that "the key is this input" is a small relation,
+/// and the other environment bits keep their number as level, below every route variable.
+/// Otherwise every environment bit gets a level above every route variable (in the placed
+/// blocks of record positions past the record), so that a predicate branches on keys first
+/// and holds one function of the environment per key.
+pub fn place(net: &Net, beside: bool) {
+    let s = &net.schema;
+    let key: Vec<usize> = s.key.iter().flat_map(|&(f, _)| (0..s.widths[f]).map(move |i| s.bit(f, i))).collect();
+    let per = BLOCKS - PLACED - 2;
+    let mut level: Vec<u32> = (0..net.env).map(|n| if beside { n } else { ROUTE + BLOCKS * (s.width + n / per) + PLACED + n % per }).collect();
+    let mut slots = vec![0u32; s.width as usize];
+    for o in net.origins.iter().filter(|_| beside) {
+        for (i, v) in o.bits.iter().enumerate() {
+            let Val::Env(n, _) = *v else { continue };
+            if key.contains(&(i + 1)) && level[n as usize] == n {
+                level[n as usize] = ROUTE + BLOCKS * (i as u32 + 1) + PLACED + slots[i + 1];
+                slots[i + 1] += 1;
+            }
+        }
+    }
+    assert!(slots.iter().all(|&n| n < per), "too many environment bits on one key bit");
+    let bits = level.iter().enumerate().map(|(n, &l)| (l, n as u32)).collect();
+    LEVELS.set((level, bits)).expect("levels are fixed once");
+}
+
+/// The level of environment bit `v`.
+pub fn level(v: u32) -> u32 {
+    LEVELS.get().map_or(v, |l| l.0[v as usize])
+}
+
+/// The environment bit at `level`.
+pub fn bit(level: u32) -> u32 {
+    env_at(level).expect("the level of an environment bit")
+}
+
+/// The environment bit at `level`, or `None` for a route variable.
+pub fn env_at(level: u32) -> Option<u32> {
+    match LEVELS.get() {
+        Some(l) => l.1.get(&level).copied(),
+        None => (level < ROUTE).then_some(level),
+    }
+}
 
 /// The record whose bits are the predicate variables of block `block`.
 pub fn vars(bdd: &mut Bdd, s: &Schema, block: u32) -> Vec<Node> {
@@ -42,7 +95,10 @@ pub fn graph(bdd: &Bdd, p: Node) -> Vec<(Node, u32, Node, Node)> {
 pub fn apply<A: Alg>(a: &mut A, g: &[(Node, u32, Node, Node)], root: Node, r: &[A::T]) -> A::T {
     let mut val = Mixed::<Node, A::T>::default();
     for &(f, v, lo, hi) in g {
-        let x = if v >= ROUTE { r[((v - ROUTE) / BLOCKS) as usize] } else { a.env(v) };
+        let x = match env_at(v) {
+            Some(n) => a.env(n),
+            None => r[((v - ROUTE) / BLOCKS) as usize],
+        };
         let [l, h] = [lo, hi].map(|c| if c <= TRUE { a.konst(c == TRUE) } else { val[&c] });
         let y = a.ite(x, h, l);
         val.insert(f, y);
@@ -123,7 +179,7 @@ impl Alg for Bdds<'_> {
         if b { TRUE } else { FALSE }
     }
     fn env(&mut self, v: u32) -> Node {
-        self.0.lit(v, true)
+        self.0.lit(level(v), true)
     }
     fn and(&mut self, a: Node, b: Node) -> Node {
         self.0.and(a, b)
@@ -435,7 +491,7 @@ pub fn admitted(bdd: &mut Bdd, net: &Net, budget: Option<usize>) -> Node {
         h = bdd.and(h, x);
     }
     if let Some(k) = budget {
-        let b = bdd.at_most_false(&net.fail, k);
+        let b = bdd.at_most_false(&net.fail.iter().map(|&v| level(v)).collect::<Vec<_>>(), k);
         h = bdd.and(h, b);
     }
     h

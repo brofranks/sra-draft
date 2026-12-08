@@ -100,6 +100,17 @@ pub fn monotone(net: &Net) -> bool {
         return false;
     }
     let mut bdd = Bdd::default();
+    // An origin stays offered when a link comes up.
+    let born = net.origins.iter().all(|o| {
+        let g = route::origin(&mut Bdds(&mut bdd), s, o)[0];
+        bdd.support(g).into_iter().all(|v| {
+            let (lo, hi) = (bdd.restrict(g, v, false), bdd.restrict(g, v, true));
+            bdd.diff(lo, hi) == FALSE
+        })
+    });
+    if !born {
+        return false;
+    }
     let x = route::vars(&mut bdd, s, 0);
     let y = route::vars(&mut bdd, s, 1);
     let reach = rec::reach(&mut bdd, net);
