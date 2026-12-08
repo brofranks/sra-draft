@@ -454,7 +454,7 @@ fn chosen<A: Alg>(a: &mut A, net: &Net, goals: &Goals, v: usize, state: &[Vec<A:
         .iter()
         .map(|&k| {
             let r = route::origin(a, s, &net.origins[k]);
-            r.into_iter().map(|x| a.and(x, care)).collect()
+            r.into_iter().map(|x| a.within(x, care)).collect()
         })
         .collect();
     for &k in net.into[v].iter().filter(|&&k| goals.live[k]) {
@@ -469,7 +469,7 @@ fn chosen<A: Alg>(a: &mut A, net: &Net, goals: &Goals, v: usize, state: &[Vec<A:
         }
     }
     let best = route::select(a, s, &o);
-    best.into_iter().enumerate().map(|(b, x)| if keep[b] { x } else { f }).collect()
+    best.into_iter().enumerate().map(|(b, x)| if keep[b] { a.small(x, care) } else { f }).collect()
 }
 
 /// Iterates the routers of worsening group `comp` from "no routes" to their stable state,
@@ -493,7 +493,7 @@ fn settle<A: Alg>(a: &mut A, net: &Net, goals: &Goals, comp: &[usize], state: &m
         assert!(round <= cap, "no fixpoint after {cap} evaluations in a worsening group");
         queued[v] = false;
         let r = chosen(a, net, goals, v, state, &n[v], sel, care);
-        if state[v] == r {
+        if a.settled(&state[v], &r, care) {
             continue;
         }
         state[v] = r;
@@ -587,6 +587,10 @@ fn evaluate(bdd: &mut Bdd, net: &Net, plan: &Plan, q: &Query, goals: &Goals, car
         }
         let round = settle(&mut a, net, goals, &comp, &mut state, &n, &sel, care);
         stats.rounds = stats.rounds.max(round);
+    }
+    // Callers read records as "no route" outside `care`.
+    if route::fwd_min() {
+        state.iter_mut().flatten().for_each(|x| *x = a.and(*x, care));
     }
     state
 }
@@ -792,6 +796,9 @@ pub fn project(net: &Net, plan: &Plan, q: &Query, budget: Option<usize>, mode: N
         (0..guessed.len()).map(|k| sup.iter().any(|&x| x >= net.env && (x - net.env) % g == k as u32)).collect()
     };
     factors.push(qf);
+    if route::fwd_min() {
+        factors.push(care);
+    }
     let routers_of = |bdd: &Bdd, f: Node| -> Vec<usize> {
         let mut r: Vec<usize> = bdd.support(f).into_iter().filter(|&x| x >= net.env).map(|x| ((x - net.env) % g) as usize).collect();
         r.sort_unstable();

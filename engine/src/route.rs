@@ -76,6 +76,22 @@ pub trait Alg {
         self.ite(b, a, na)
     }
 
+    /// `x` inside `care`: conjoined with it, or with `HYBRID_FWD_MIN` any small function
+    /// that agrees with `x` there.
+    fn within(&mut self, x: Self::T, care: Self::T) -> Self::T {
+        self.and(x, care)
+    }
+
+    /// `x` made small given that only `care` matters; the identity unless `HYBRID_FWD_MIN`.
+    fn small(&mut self, x: Self::T, _care: Self::T) -> Self::T {
+        x
+    }
+
+    /// Whether records `x` and `y` are the same where it matters.
+    fn settled(&mut self, x: &[Self::T], y: &[Self::T], _care: Self::T) -> bool {
+        x == y
+    }
+
     fn lit(&mut self, v: u32, pos: bool) -> Self::T {
         let x = self.env(v);
         if pos { x } else { self.not(x) }
@@ -118,6 +134,22 @@ impl Alg for Bdds<'_> {
     fn or(&mut self, a: Node, b: Node) -> Node {
         self.0.or(a, b)
     }
+    fn within(&mut self, x: Node, care: Node) -> Node {
+        if fwd_min() { self.0.simplify(x, care) } else { self.0.and(x, care) }
+    }
+    fn small(&mut self, x: Node, care: Node) -> Node {
+        if fwd_min() { self.0.simplify(x, care) } else { x }
+    }
+    fn settled(&mut self, x: &[Node], y: &[Node], care: Node) -> bool {
+        if fwd_min() { x.iter().zip(y).all(|(&p, &q)| self.0.agree(p, q, care)) } else { x == y }
+    }
+}
+
+/// Whether the forward engine treats its care set as don't-cares (`HYBRID_FWD_MIN`), as
+/// the backward engine's `min` does.
+pub fn fwd_min() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HYBRID_FWD_MIN").is_ok())
 }
 
 /// Shared Boolean circuits whose environment-only parts stay BDDs.
