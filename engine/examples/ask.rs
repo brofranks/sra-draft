@@ -1,7 +1,7 @@
 //! `ask SPEC [none|BUDGET] [QUERY]`: answers a record spec's queries backward.
 //!
 //! One line per query: name, kind, `ask`, answer, environment count and FNV-1a hash,
-//! milliseconds, and statistics. `HYBRID_ASK` lists optional steps (`up`, `lazy`, `factor`, `canon`, `split`, `pin`, `care`, `need`, `wide`, `sum`, `joint`, `prod`, `min`, `bits`, `mid`, `reach`), and
+//! milliseconds, and statistics. `HYBRID_ASK` lists optional steps (`up`, `lazy`, `factor`, `canon`, `split`, `pin`, `care`, `need`, `wide`, `sum`, `joint`, `prod`, `min`, `bits`, `mid`, `reach`, `bucket`), and
 //! `HYBRID_CHECK=1` compares every answer set with the forward record engine.
 
 use std::time::Instant;
@@ -20,7 +20,7 @@ fn run() {
     let budget = args.get(2).filter(|b| *b != "none").map(|b| b.parse().expect("budget"));
     let plan = Plan::new(&net);
     let flags = std::env::var("HYBRID_ASK").unwrap_or_default();
-    let opts = Opts { up: flags.contains("up"), lazy: flags.contains("lazy"), factor: flags.contains("factor"), canon: flags.contains("canon"), split: flags.contains("split"), pin: flags.contains("pin"), care: flags.contains("care"), need: flags.contains("need"), wide: flags.contains("wide"), sum: flags.contains("sum"), joint: flags.contains("joint"), prod: flags.contains("prod"), min: flags.contains("min"), bits: flags.contains("bits"), mid: flags.contains("mid"), reach: flags.contains("reach") };
+    let opts = Opts { up: flags.contains("up"), lazy: flags.contains("lazy"), factor: flags.contains("factor"), canon: flags.contains("canon"), split: flags.contains("split"), pin: flags.contains("pin"), care: flags.contains("care"), need: flags.contains("need"), wide: flags.contains("wide"), sum: flags.contains("sum"), joint: flags.contains("joint"), prod: flags.contains("prod"), min: flags.contains("min"), bits: flags.contains("bits"), mid: flags.contains("mid"), reach: flags.contains("reach"), bucket: flags.contains("bucket") };
     let check = std::env::var("HYBRID_CHECK").is_ok();
     let cut = plan.cut.iter().filter(|&&c| c).count();
     println!("# ask routers={} edges={} cut={cut} width={} env={} opts={flags}", net.routers, net.edges.len(), net.schema.width, net.env);

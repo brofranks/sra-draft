@@ -1,0 +1,15 @@
+# Other families, both engines, budget 1.
+adv 4 - 1 ask 8 32 128 512
+adv 4 - 1 project 8 32 128 512
+mesh 4 - 1 ask 4 8 16 32
+mesh 4 - 1 project 4 8 16 32
+chain 4 - 1 ask 4 16 64 256
+chain 4 - 1 project 4 16 64 256
+chain 4 odd 1 ask 4 16 64
+chain 4 odd 1 project 4 16 64
+apart 4 odd 1 ask 4 16 64
+apart 4 odd 1 project 4 16 64
+clique 4 - 1 ask 4 6 8 12
+clique 4 - 1 project 4 6 8 12
+backup 4 - 1 ask 8 32 128 512
+backup 4 - 1 project 8 32 128 512

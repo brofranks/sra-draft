@@ -97,6 +97,9 @@ pub struct Opts {
     /// Under `min`, a residual record outside the routes any router can hold is outside
     /// the care set: it never equals a selected route.
     pub reach: bool,
+    /// The query and the cut routers' equations stay separate factors, and a residual
+    /// record is projected as soon as the factors that mention it are joined.
+    pub bucket: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -154,6 +157,10 @@ pub struct Ask<'a> {
     base: u32,
     /// The environments answers must be right in.
     care: Node,
+    /// Under `reach`, per residual record, that it is a route some router can hold, and
+    /// the care set per set of residual records a function mentions.
+    reached: Vec<Node>,
+    cares: HashMap<Vec<u32>, Node>,
     /// Under `bits`: the predicate of the one goal per router, and per goal the relation
     /// in which each offer wins, the keys it was last answered at, and the attribute bits
     /// asked of it with their answers.
@@ -230,14 +237,14 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
-        let mut h = h;
+        let mut reached = Vec::new();
         if opts.reach {
             let held = rec::reach(&mut bdd, net);
             for (b, g) in guess.iter().flatten().enumerate() {
                 let there = bdd.relabel(held, &|v| if v >= ROUTE { v + b as u32 + 1 } else { v });
                 let ng = bdd.not(g[0]);
                 let ok = bdd.or(ng, there);
-                h = bdd.and(h, ok);
+                reached.push(ok);
             }
         }
         let mut keyp = x[0];
@@ -246,7 +253,7 @@ impl<'a> Ask<'a> {
             let e = Bdds(&mut bdd).xnor(x[i], k);
             keyp = bdd.and(keyp, e);
         }
-        Ask { bdd, net, opts, x, key, out, born, guess, care: h, keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, care: h, reached, cares: HashMap::new(), keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
     }
 
     /// Charges the time and nodes since the last call to the current phase and enters
@@ -575,13 +582,32 @@ impl<'a> Ask<'a> {
         a
     }
 
+    /// Where functions `fs` must be right: the admitted environments, and reachable values
+    /// of the residual records they mention. The records' conditions are independent, so
+    /// one care set over all of them would be their product.
+    fn care_of(&mut self, fs: &[Node]) -> Node {
+        if self.reached.is_empty() {
+            return self.care;
+        }
+        let mut blocks: Vec<u32> = fs.iter().flat_map(|&f| self.bdd.support(f)).filter(|&x| x >= ROUTE).map(|x| (x - ROUTE) % BLOCKS).filter(|&b| b >= 1 && b < self.base).collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        if let Some(&c) = self.cares.get(&blocks) {
+            return c;
+        }
+        let c = blocks.iter().fold(self.care, |c, &b| self.bdd.and(c, self.reached[b as usize - 1]));
+        self.cares.insert(blocks, c);
+        c
+    }
+
     /// The answer to keep when a goal's answer `old` is recomputed as `new`: `old` if they
     /// agree where answers must be right.
     fn kept(&mut self, new: Node, old: Node) -> Node {
         if !self.opts.min || new == old {
             return new;
         }
-        if self.bdd.agree(new, old, self.care) { old } else { self.bdd.simplify(new, self.care) }
+        let care = self.care_of(&[new, old]);
+        if self.bdd.agree(new, old, care) { old } else { self.bdd.simplify(new, care) }
     }
 
     /// The key relation of `v` at the keys it is asked about: an offer wins with key `k`
@@ -610,7 +636,8 @@ impl<'a> Ask<'a> {
             // The offers' answers are arbitrary outside the care set, and their
             // combinations grow there unless they are simplified as they are built.
             if self.opts.mid {
-                above = self.bdd.simplify(above, self.care);
+                let care = self.care_of(&[above]);
+                above = self.bdd.simplify(above, care);
             }
         }
         let (mut any, mut wins) = (FALSE, Vec::with_capacity(n));
@@ -618,7 +645,8 @@ impl<'a> Ask<'a> {
             let top = self.bdd.diff(o, above);
             let mut w = self.bdd.diff(top, any);
             if self.opts.mid {
-                w = self.bdd.simplify(w, self.care);
+                let care = self.care_of(&[w]);
+                w = self.bdd.simplify(w, care);
             }
             any = self.bdd.or(any, w);
             wins.push(w);
@@ -926,16 +954,34 @@ impl<'a> Ask<'a> {
         }
         let was = self.enter(2);
         let s = &self.net.schema;
-        if self.opts.reach && !self.read.is_empty() {
-            any = self.bdd.and(any, self.care);
+        let mut factors = any;
+        factors.extend(self.reached.clone());
+        if !self.opts.bucket {
+            factors = vec![factors.iter().fold(TRUE, |f, &g| self.bdd.and(f, g))];
         }
-        for c in self.read.clone() {
-            let b = self.guess.iter().take(c + 1).filter(|g| g.is_some()).count() as u32;
+        let mut left: Vec<u32> = (1..=self.read.len() as u32).collect();
+        while !left.is_empty() {
+            let sups: Vec<Vec<u32>> = factors.iter().map(|&f| self.bdd.support(f).into_iter().filter(|&x| x >= ROUTE).map(|x| (x - ROUTE) % BLOCKS).collect()).collect();
+            // The record whose factors mention the fewest other records goes first.
+            let width = |b: u32| {
+                let mut all: Vec<u32> = sups.iter().filter(|r| r.contains(&b)).flatten().copied().collect();
+                all.sort_unstable();
+                all.dedup();
+                all.len()
+            };
+            let i = (0..left.len()).min_by_key(|&i| width(left[i])).unwrap();
+            let b = left.swap_remove(i);
+            let mut f = TRUE;
+            let mut rest = Vec::new();
+            for (&g, r) in factors.iter().zip(&sups) {
+                if r.contains(&b) { f = self.bdd.and(f, g) } else { rest.push(g) }
+            }
             let gs = self.cube(b, 0..s.width as usize);
-            any = self.bdd.exists(any, gs);
+            rest.push(self.bdd.exists(f, gs));
+            factors = rest;
         }
         let h = route::admitted(&mut self.bdd, self.net, budget);
-        let r = self.bdd.and(any, h);
+        let r = factors.iter().fold(h, |f, &g| self.bdd.and(f, g));
         self.enter(was);
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
@@ -1041,7 +1087,7 @@ impl Ask<'_> {
 
     /// The query over the current answers, joined with the selection equation of every
     /// residual record read.
-    fn join(&mut self, q: &Query) -> Node {
+    fn join(&mut self, q: &Query) -> Vec<Node> {
         let s = &self.net.schema;
         let mut any = FALSE;
         for term in &q.dnf {
@@ -1058,6 +1104,7 @@ impl Ask<'_> {
         // query reads it: an environment in which some part of the network has no stable
         // state has no stable state at all.
         self.read = (0..self.net.routers).filter(|&v| self.guess[v].is_some()).collect();
+        let mut factors = vec![any];
         for c in self.read.clone() {
             let g = self.guess[c].clone().unwrap();
             let mut a = Bdds(&mut self.bdd);
@@ -1091,9 +1138,9 @@ impl Ask<'_> {
             };
             let empty = self.bdd.diff(none, route);
             let agree = self.bdd.or(held, empty);
-            any = self.bdd.and(any, agree);
+            factors.push(agree);
         }
-        any
+        factors
     }
 }
 
