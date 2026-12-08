@@ -91,6 +91,9 @@ pub struct Opts {
     /// functions. A bit is the union over offers of where the offer wins and its route has
     /// the bit, which is a preimage through the offer's transfer.
     pub bits: bool,
+    /// Under `min` and `bits`, the relations a router's goal builds from its offers are
+    /// simplified against the care set as they are built.
+    pub mid: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -591,11 +594,19 @@ impl<'a> Ask<'a> {
             let moved = self.rename(o, &[self.base], &[BLOCKS - 2]);
             let a = self.bdd.and_exists(moved, over, hs);
             above = self.bdd.or(above, a);
+            // The offers' answers are arbitrary outside the care set, and their
+            // combinations grow there unless they are simplified as they are built.
+            if self.opts.mid {
+                above = self.bdd.simplify(above, self.care);
+            }
         }
         let (mut any, mut wins) = (FALSE, Vec::with_capacity(n));
         for &o in &e {
             let top = self.bdd.diff(o, above);
-            let w = self.bdd.diff(top, any);
+            let mut w = self.bdd.diff(top, any);
+            if self.opts.mid {
+                w = self.bdd.simplify(w, self.care);
+            }
             any = self.bdd.or(any, w);
             wins.push(w);
         }
