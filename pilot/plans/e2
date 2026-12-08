@@ -1,0 +1,5 @@
+# Independent and chained gadgets past 256 residual records.
+chain 4 - 1 ask 256 1024
+chain 4 odd 1 ask 256 1024
+apart 4 odd 1 ask 256 1024
+apart 4 - 1 ask 256 1024

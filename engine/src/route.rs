@@ -15,7 +15,7 @@ use crate::net::{Case, Cmp, Guard, Net, Origin, Schema, Test, Upd, Val};
 pub const ROUTE: u32 = 1 << 24;
 
 /// The number of route blocks: block 0 is the route a predicate is about.
-pub const BLOCKS: u32 = 256;
+pub const BLOCKS: u32 = 4096;
 
 /// The record whose bits are the predicate variables of block `block`.
 pub fn vars(bdd: &mut Bdd, s: &Schema, block: u32) -> Vec<Node> {

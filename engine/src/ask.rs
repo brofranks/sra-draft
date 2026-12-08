@@ -27,13 +27,19 @@
 //! until none changes. That is iteration from "no routes", restricted to the goals the
 //! query reaches.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
 use crate::net::{Net, Query};
 use crate::rec::{self, Plan};
 use crate::route::{self, Alg, BLOCKS, Bdds, ROUTE};
+
+/// The narrowing steps taken per router before the possible routes are used as they are.
+const STEPS: usize = 200;
+
+/// The nodes the narrowing may make before the possible routes are used as they are.
+const GROWTH: usize = 1 << 21;
 
 /// Optional steps, each off in the literal algorithm.
 #[derive(Clone, Copy, Default, Debug)]
@@ -100,6 +106,9 @@ pub struct Opts {
     /// The query and the cut routers' equations stay separate factors, and a residual
     /// record is projected as soon as the factors that mention it are joined.
     pub bucket: bool,
+    /// Residual records are confined, per environment, to the routes their routers can
+    /// select: a narrowing from all routes that keeps every stable state.
+    pub narrow: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -610,6 +619,116 @@ impl<'a> Ask<'a> {
         if self.bdd.agree(new, old, care) { old } else { self.bdd.simplify(new, care) }
     }
 
+    /// Narrows, per router and environment, the routes the router can select in a stable
+    /// state, and confines the residual records to them. A route stays possible while some
+    /// offer can deliver it and no other offer certainly delivers a preferred one, where
+    /// an offer is certain of what every possible route of its sender gives. Each step
+    /// keeps every stable state, so the narrowing can stop anywhere; answers stay exact
+    /// because the sets are used as care sets only.
+    fn narrow(&mut self) {
+        let was = self.enter(0);
+        let n = self.net.routers;
+        let width = self.x.len();
+        let x = self.x.clone();
+        let y = route::vars(&mut self.bdd, &self.net.schema, BLOCKS - 1);
+        let k = self.key(BLOCKS - 2);
+        let xs = self.cube(0, 0..width);
+        let held = rec::reach(&mut self.bdd, self.net);
+        let top = Bdds(&mut self.bdd).all([held, x[0], self.care]);
+        let (mut can, mut none) = (vec![top; n], vec![self.care; n]);
+        let beats = route::better(&mut Bdds(&mut self.bdd), &self.net.schema, &x, &k);
+        let loses = route::better(&mut Bdds(&mut self.bdd), &self.net.schema, &k, &x);
+        let mut rels: HashMap<usize, Node> = HashMap::new();
+        let mut queue: VecDeque<usize> = (0..n).collect();
+        let mut queued = vec![true; n];
+        let (mut steps, start) = (0, self.bdd.size());
+        while let Some(v) = queue.pop_front() {
+            queued[v] = false;
+            if steps == STEPS * n || self.bdd.size() - start > GROWTH {
+                break;
+            }
+            steps += 1;
+            if self.trace && steps % 64 == 0 {
+                let sizes: usize = can.iter().map(|&c| route::graph(&self.bdd, c).len()).sum();
+                eprintln!("trace narrowing steps={steps} queue={} nodes={sizes} made={} ms={}", queue.len(), self.bdd.size(), self.since.elapsed().as_millis());
+            }
+            let born = self.net.born[v].clone();
+            let mut offers = Vec::new();
+            for &o in &born {
+                let r = self.born[o].clone();
+                let mut a = Bdds(&mut self.bdd);
+                let same = route::eq(&mut a, &x, &r);
+                let has = a.and(same, r[0]);
+                offers.push((self.bdd.and(has, self.care), self.bdd.diff(self.care, r[0])));
+            }
+            for e in self.net.into[v].clone() {
+                let out = self.out[e].clone();
+                let rel = *rels.entry(e).or_insert_with(|| {
+                    let mut a = Bdds(&mut self.bdd);
+                    let same = route::eq(&mut a, &y[1..], &out[1..]);
+                    a.and(same, out[0])
+                });
+                let u = self.net.edges[e].src;
+                let image = self.bdd.and_exists(can[u], rel, xs);
+                let image = self.rename(image, &[BLOCKS - 1], &[0]);
+                let image = self.bdd.and(image, x[0]);
+                let dropped = self.bdd.diff(can[u], out[0]);
+                let dropped = self.bdd.exists(dropped, xs);
+                offers.push((image, self.bdd.or(none[u], dropped)));
+            }
+            // Per offer, the keys it certainly beats, and the keys it certainly matches or beats.
+            let sure: Vec<(Node, Node)> = offers.iter().map(|&(o, absent)| {
+                let behind = self.bdd.diff(o, beats);
+                let behind = self.bdd.exists(behind, xs);
+                let below = self.bdd.and_exists(o, loses, xs);
+                let present = self.bdd.diff(self.care, absent);
+                (self.bdd.diff(present, behind), self.bdd.diff(present, below))
+            }).collect();
+            let mut after = vec![FALSE; offers.len() + 1];
+            for i in (0..offers.len()).rev() {
+                after[i] = self.bdd.or(after[i + 1], sure[i].0);
+            }
+            let (mut before, mut any, mut gone) = (FALSE, FALSE, self.care);
+            for (i, &(o, absent)) in offers.iter().enumerate() {
+                let beaten = self.bdd.or(before, after[i + 1]);
+                let beaten = self.rename(beaten, &[BLOCKS - 2], &[0]);
+                let left = self.bdd.diff(o, beaten);
+                any = self.bdd.or(any, left);
+                gone = self.bdd.and(gone, absent);
+                before = self.bdd.or(before, sure[i].1);
+            }
+            let (any, gone) = (self.bdd.and(any, can[v]), self.bdd.and(gone, none[v]));
+            if any != can[v] || gone != none[v] {
+                can[v] = any;
+                none[v] = gone;
+                for &e in &self.net.out[v] {
+                    let w = self.net.edges[e].dst;
+                    if !queued[w] {
+                        queued[w] = true;
+                        queue.push_back(w);
+                    }
+                }
+            }
+        }
+        let cuts: Vec<usize> = (0..n).filter(|&v| self.guess[v].is_some()).collect();
+        for (b, &c) in cuts.iter().enumerate() {
+            let g0 = self.guess[c].as_ref().unwrap()[0];
+            let there = self.rename(can[c], &[0], &[b as u32 + 1]);
+            let there = self.bdd.and(there, g0);
+            let absent = self.bdd.diff(none[c], g0);
+            let ok = self.bdd.or(there, absent);
+            if self.trace {
+                eprintln!("trace narrow router={c} steps={steps} left={} nodes={}", queue.len(), route::graph(&self.bdd, ok).len());
+            }
+            match self.reached.get_mut(b) {
+                Some(r) => *r = self.bdd.and(*r, ok),
+                None => self.reached.push(ok),
+            }
+        }
+        self.cares.clear();
+        self.enter(was);
+    }
+
     /// The key relation of `v` at the keys it is asked about: an offer wins with key `k`
     /// where it delivers `k`, no offer delivers a key above `k`, and no earlier offer
     /// delivers `k`.
@@ -629,6 +748,7 @@ impl<'a> Ask<'a> {
         let over = route::better(&mut Bdds(&mut self.bdd), s, &high, &k);
         let hs = self.cube(BLOCKS - 2, self.key.clone().into_iter());
         let mut above = FALSE;
+        let t0 = Instant::now();
         for &o in &e {
             let moved = self.rename(o, &[self.base], &[BLOCKS - 2]);
             let a = self.bdd.and_exists(moved, over, hs);
@@ -640,6 +760,7 @@ impl<'a> Ask<'a> {
                 above = self.bdd.simplify(above, care);
             }
         }
+        let t1 = Instant::now();
         let (mut any, mut wins) = (FALSE, Vec::with_capacity(n));
         for &o in &e {
             let top = self.bdd.diff(o, above);
@@ -650,6 +771,10 @@ impl<'a> Ask<'a> {
             }
             any = self.bdd.or(any, w);
             wins.push(w);
+        }
+        if self.trace && t0.elapsed().as_millis() > 100 {
+            let sizes: Vec<usize> = e.iter().map(|&o| route::graph(&self.bdd, o).len()).collect();
+            eprintln!("trace keyed router={v} offers={n} above_ms={} wins_ms={} above={} any={} offers={sizes:?}", (t1 - t0).as_millis(), t1.elapsed().as_millis(), route::graph(&self.bdd, above).len(), route::graph(&self.bdd, any).len());
         }
         self.enter(was);
         self.wins[g] = wins;
@@ -937,6 +1062,9 @@ impl<'a> Ask<'a> {
     /// The admitted environments with a stable state satisfying `q` (for `no` queries, those
     /// without one).
     pub fn query(&mut self, q: &Query, budget: Option<usize>) -> Node {
+        if self.opts.narrow {
+            self.narrow();
+        }
         // The join is rebuilt until a pass leaves every answer it read unchanged.
         let mut any = self.join(q);
         loop {
@@ -996,8 +1124,100 @@ impl<'a> Ask<'a> {
                 blocks.sort_unstable();
                 blocks.dedup();
                 let held: Vec<(usize, usize)> = self.held[g].iter().map(|&(j, a)| (j, route::graph(&self.bdd, a).len())).collect();
-                eprintln!("trace big router={} nodes={n} env={} blocks={blocks:?} bits={held:?}", self.goals[g].0, sup.iter().filter(|&&x| x < ROUTE).count());
+                // The functions of routes left once the environment is read, and the size
+                // of the answer with each residual record projected alone.
+                let (mut seen, mut stack, mut cross) = (HashSet::new(), vec![self.value[g]], 0);
+                while let Some(f) = stack.pop() {
+                    if let Some((x, lo, hi)) = self.bdd.decision(f) {
+                        if seen.insert(f) {
+                            if x < ROUTE { stack.extend([lo, hi]) } else { cross += 1 }
+                        }
+                    }
+                }
+                let mut alone = Vec::new();
+                for &b in &blocks {
+                    if b > 0 && b < self.base {
+                        let cube = self.cube(b, 0..self.x.len());
+                        let f = self.bdd.exists(self.value[g], cube);
+                        alone.push((b, route::graph(&self.bdd, f).len()));
+                    }
+                }
+                eprintln!("trace big router={} nodes={n} env={} cross={cross} blocks={blocks:?} without={alone:?} bits={held:?}", self.goals[g].0, sup.iter().filter(|&&x| x < ROUTE).count());
             }
+        }
+        if std::env::var("HYBRID_TIGHT").is_ok() {
+            // Experiment: the answers simplified against the stable records of each cut
+            // router per environment, which the solved equations give.
+            let eqs = self.join(q)[1..].to_vec();
+            let mut sol = eqs.iter().chain(&self.reached.clone()).fold(self.care, |f, &g| self.bdd.and(f, g));
+            sol = self.bdd.and(sol, h);
+            let n = self.read.len() as u32;
+            let width = self.x.len();
+            let mut tight = Vec::new();
+            for b in 1..=n {
+                let mut c = sol;
+                for o in (1..=n).filter(|&o| o != b) {
+                    let cube = self.cube(o, 0..width);
+                    c = self.bdd.exists(c, cube);
+                }
+                let cube = self.cube(b, 0..width);
+                let mut multi = FALSE;
+                for x in self.bdd.support(c).into_iter().filter(|&x| x >= ROUTE) {
+                    let (hi, lo) = (self.bdd.restrict(c, x, true), self.bdd.restrict(c, x, false));
+                    let (hi, lo) = (self.bdd.exists(hi, cube), self.bdd.exists(lo, cube));
+                    let both = self.bdd.and(hi, lo);
+                    multi = self.bdd.or(multi, both);
+                }
+                let some = self.bdd.exists(c, cube);
+                eprintln!("trace tight block={b} nodes={} envs={:e} several={:e}", route::graph(&self.bdd, c).len(), self.bdd.density(some), self.bdd.density(multi));
+                tight.push(c);
+            }
+            eprintln!("trace tight solutions={} admitted={:e}", route::graph(&self.bdd, sol).len(), self.bdd.density(h));
+            self.reached = tight;
+            self.cares.clear();
+            let (mut before, mut after, mut free) = (0, 0, 0);
+            for g in 0..self.goals.len() {
+                let care = self.care_of(&[self.value[g]]);
+                let f = self.bdd.simplify(self.value[g], care);
+                before += route::graph(&self.bdd, self.value[g]).len();
+                after += route::graph(&self.bdd, f).len();
+                free += self.bdd.support(f).iter().all(|&x| x < ROUTE || (x - ROUTE) % BLOCKS >= self.base) as usize;
+                if before > 0 && route::graph(&self.bdd, self.value[g]).len() > 10000 {
+                    eprintln!("trace tight router={} nodes={} to {}", self.goals[g].0, route::graph(&self.bdd, self.value[g]).len(), route::graph(&self.bdd, f).len());
+                }
+            }
+            eprintln!("trace tight answers={before} to {after}, {free} of {} without residual records", self.goals.len());
+            // The cost of answering from scratch when the stable records are known up front.
+            self.index.clear();
+            self.goals.clear();
+            self.value.clear();
+            self.keys.clear();
+            self.readers.clear();
+            self.dirty = Default::default();
+            self.queued.clear();
+            self.closed.clear();
+            self.renamed.clear();
+            self.pulled.clear();
+            self.widened.clear();
+            self.wins.clear();
+            self.upto.clear();
+            self.held.clear();
+            self.open.clear();
+            self.leaked.clear();
+            self.bits = vec![vec![false; self.x.len()]; self.net.routers];
+            let (t, made) = (Instant::now(), self.bdd.size());
+            let mut any = self.join(q);
+            loop {
+                let read = self.bits.clone();
+                let quiet = self.settle() == 0 && read == self.bits && self.dirty.is_empty();
+                let again = self.join(q);
+                if quiet && again == any && read == self.bits && self.dirty.is_empty() {
+                    break;
+                }
+                any = again;
+            }
+            let sizes: usize = self.value.iter().map(|&f| route::graph(&self.bdd, f).len()).sum();
+            eprintln!("trace tight again ms={} made={} answers={sizes} goals={}", t.elapsed().as_millis(), self.bdd.size() - made, self.goals.len());
         }
         let all = (self.key.len() as f64).exp2();
         for g in 0..self.goals.len() {
