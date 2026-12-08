@@ -47,12 +47,12 @@ fn run() {
             String::new()
         };
         println!(
-            "{}\t{}\task\t{}\t{count}\t{}\t{ms:.1}\tasks={} hits={} goals={} up={} keys={} live={} depth={} pred={} redo={} grown={} split={} terms={} cut={} peak={} asked={:.0}/{:.1} answer={}/{:.0} ms={:.0}/{:.0}/{:.0}/{:.0}/{:.0}/{:.0}{verdict}",
+            "{}\t{}\task\t{}\t{count}\t{}\t{ms:.1}\tasks={} hits={} goals={} up={} keys={} live={} depth={} pred={} redo={} grown={} split={} terms={} cut={} peak={} asked={:.0}/{:.1} answer={}/{:.0} ms={} made={}{verdict}",
             q.name,
             if q.no { "no" } else { "some" },
             if count > 0.0 { "sat" } else { "unsat" },
             hash.map_or("-".into(), |h| format!("{h:016x}")),
-            st.asks, st.hits, st.goals, st.up, st.keys, st.live, st.depth, st.pred, st.redo, st.grown, st.split, st.terms, st.cut, st.peak, st.asked, st.asked_sum / st.goals.max(1) as f64, st.answer, st.answer_sum as f64 / st.goals.max(1) as f64, st.ms[0], st.ms[1], st.ms[2], st.ms[3], st.ms[4], st.ms[5]
+            st.asks, st.hits, st.goals, st.up, st.keys, st.live, st.depth, st.pred, st.redo, st.grown, st.split, st.terms, st.cut, st.peak, st.asked, st.asked_sum / st.goals.max(1) as f64, st.answer, st.answer_sum as f64 / st.goals.max(1) as f64, st.ms.iter().map(|m| format!("{m:.0}")).collect::<Vec<_>>().join("/"), st.made.iter().map(|m| (m / 1000).to_string()).collect::<Vec<_>>().join("/")
         );
     }
     if bad {

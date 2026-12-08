@@ -1,0 +1,8 @@
+# Baseline for the optimization rounds: backward (HYBRID_ASK from the environment) beside
+# the forward engine, budget 1.
+gr 8 - 1 ask 64 256 1024
+gr 8 - 1 project 64 256 1024
+ft 2 - 1 ask 6 8 10
+ft 2 - 1 project 6 8 10
+gr 8 odd 1 ask 16 32 64
+gr 8 odd 1 project 16 32 64

@@ -109,9 +109,11 @@ pub struct Stats {
     pub asked_sum: f64,
     pub answer: usize,
     pub answer_sum: usize,
-    /// Milliseconds in preimages, in key elimination, in the final join, in renaming, in
-    /// splitting, and in combining offers.
-    pub ms: [f64; 6],
+    /// Milliseconds, exclusive, per phase: preimages, key elimination, the final join,
+    /// renaming, splitting, combining offers, building comparisons, projecting asked keys,
+    /// and everything else. `made` is the decision nodes created in each, in thousands.
+    pub ms: [f64; 9],
+    pub made: [usize; 9],
 }
 
 pub struct Ask<'a> {
@@ -147,6 +149,10 @@ pub struct Ask<'a> {
     pulled: HashMap<(Node, u32, Vec<Node>), Node>,
     widened: HashMap<Node, Node>,
     trace: bool,
+    /// The phase being timed, when it began, and the store's size then.
+    phase: usize,
+    since: Instant,
+    nodes: usize,
     pub stats: Stats,
 }
 
@@ -193,7 +199,18 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
-        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), stats: Stats::default() }
+        Ask { bdd, net, opts, x, key, out, born, guess, read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+    }
+
+    /// Charges the time and nodes since the last call to the current phase and enters
+    /// `phase`; returns the phase left.
+    fn enter(&mut self, phase: usize) -> usize {
+        let now = Instant::now();
+        self.stats.ms[self.phase] += (now - self.since).as_secs_f64() * 1e3;
+        self.stats.made[self.phase] += self.bdd.size() - self.nodes;
+        self.since = now;
+        self.nodes = self.bdd.size();
+        std::mem::replace(&mut self.phase, phase)
     }
 
     /// Predicate `p` with the route of `block` replaced by record `r`.
@@ -201,7 +218,7 @@ impl<'a> Ask<'a> {
         if let Some(&q) = self.pulled.get(&(p, block, r.to_vec())) {
             return q;
         }
-        let t = Instant::now();
+        let was = self.enter(0);
         let g = route::graph(&self.bdd, p);
         let mut a = Bdds(&mut self.bdd);
         let mut val = HashMap::<Node, Node>::new();
@@ -211,7 +228,7 @@ impl<'a> Ask<'a> {
             let y = a.ite(x, h, l);
             val.insert(f, y);
         }
-        self.stats.ms[0] += t.elapsed().as_secs_f64() * 1e3;
+        self.enter(was);
         let q = if p <= TRUE { p } else { val[&p] };
         self.pulled.insert((p, block, r.to_vec()), q);
         q
@@ -269,7 +286,7 @@ impl<'a> Ask<'a> {
         if let Some(&r) = self.renamed.get(&(p, from.to_vec(), to.to_vec())) {
             return r;
         }
-        let t = Instant::now();
+        let was = self.enter(3);
         // One block moved past no other block of `p` keeps the variable order, so the
         // nodes are relabeled in place.
         if let ([a], [b]) = (from, to) {
@@ -277,7 +294,7 @@ impl<'a> Ask<'a> {
             let between = |c: u32| c != a && c >= a.min(b) && c <= a.max(b);
             if !self.bdd.support(p).into_iter().any(|v| v >= ROUTE && between((v - ROUTE) % BLOCKS)) {
                 let r = self.bdd.relabel(p, &|v| if v >= ROUTE && (v - ROUTE) % BLOCKS == a { v - a + b } else { v });
-                self.stats.ms[3] += t.elapsed().as_secs_f64() * 1e3;
+                self.enter(was);
                 self.renamed.insert((p, from.to_vec(), to.to_vec()), r);
                 return r;
             }
@@ -295,7 +312,7 @@ impl<'a> Ask<'a> {
             let y = a.ite(x, h, l);
             val.insert(f, y);
         }
-        self.stats.ms[3] += t.elapsed().as_secs_f64() * 1e3;
+        self.enter(was);
         let r = if p <= TRUE { p } else { val[&p] };
         self.renamed.insert((p, from.to_vec(), to.to_vec()), r);
         r
@@ -418,14 +435,14 @@ impl<'a> Ask<'a> {
             let e = Bdds(&mut self.bdd).xnor(self.x[i], k[i]);
             same = self.bdd.and(same, e);
         }
-        let t = Instant::now();
-        let sub = self.stats.ms[0];
+        let was = self.enter(4);
         let terms = self.split(p, same, &k);
-        self.stats.ms[4] += t.elapsed().as_secs_f64() * 1e3 - (self.stats.ms[0] - sub);
+        self.enter(was);
         self.stats.terms = self.stats.terms.max(terms.len());
         let mut any = FALSE;
         for (case, rel) in terms {
             let goal = self.rename(case, &[block], &[self.base]);
+            let was = self.enter(7);
             let keys = if self.opts.need {
                 let other: Vec<(u32, bool)> = self.bdd.support(rel).into_iter().filter(|&x| x < ROUTE || (x - ROUTE) % BLOCKS != block).map(|x| (x, true)).collect();
                 let other = self.bdd.cube(&other);
@@ -435,17 +452,18 @@ impl<'a> Ask<'a> {
             } else {
                 TRUE
             };
+            self.enter(was);
             let r = self.table(v, goal, keys);
             let r = self.rename(r, &[self.base], &[block]);
-            let t = Instant::now();
+            let was = self.enter(5);
             let r = self.bdd.and(r, rel);
             any = self.bdd.or(any, r);
-            self.stats.ms[5] += t.elapsed().as_secs_f64() * 1e3;
+            self.enter(was);
         }
-        let t = Instant::now();
+        let was = self.enter(1);
         let ks = self.cube(block, self.key.clone().into_iter());
         let r = self.bdd.exists(any, ks);
-        self.stats.ms[1] += t.elapsed().as_secs_f64() * 1e3;
+        self.enter(was);
         r
     }
 
@@ -543,6 +561,7 @@ impl<'a> Ask<'a> {
             self.stats.live = self.stats.live.max(used.len() + 1);
         }
         let k = self.key(block);
+        let was = self.enter(6);
         let mut a = Bdds(&mut self.bdd);
         let mut same = TRUE;
         for &i in &self.key {
@@ -557,18 +576,19 @@ impl<'a> Ask<'a> {
         let below = route::better(&mut a, s, &k, &self.x);
         let nb = a.not(below);
         let ge = a.all([self.x[0], nb, asked]);
-        let t = Instant::now();
-        let sub = self.stats.ms[0];
+        self.enter(4);
         let terms = if self.opts.split && !pin { self.split(p, same, &k) } else { vec![(cand, TRUE)] };
-        self.stats.ms[4] += t.elapsed().as_secs_f64() * 1e3 - (self.stats.ms[0] - sub);
+        self.enter(was);
         self.stats.terms = self.stats.terms.max(terms.len());
         let d: Vec<Node> = (0..n)
             .map(|i| {
                 let mut any = FALSE;
                 for &(c, rel) in &terms {
                     let o = self.offer(v, i, c);
+                    let was = self.enter(5);
                     let o = self.bdd.and(o, rel);
                     any = self.bdd.or(any, o);
+                    self.enter(was);
                 }
                 any
             })
@@ -579,7 +599,7 @@ impl<'a> Ask<'a> {
             let exact = self.bdd.and(same, self.x[0]);
             let exact = self.bdd.and(exact, up);
             let e: Vec<Node> = (0..n).map(|i| self.offer(v, i, exact)).collect();
-            let t = Instant::now();
+            let was = self.enter(1);
             let all = e.iter().fold(FALSE, |acc, &o| self.bdd.or(acc, o));
             // Some offer has a key above `k`: the union moved to a scratch block and
             // joined with the order.
@@ -589,15 +609,14 @@ impl<'a> Ask<'a> {
             let pairs = self.bdd.and(moved, over);
             let hs = self.cube(BLOCKS - 2, self.key.clone().into_iter());
             let above = self.bdd.exists(pairs, hs);
-            self.stats.ms[1] += t.elapsed().as_secs_f64() * 1e3;
-            let t = Instant::now();
+            self.enter(5);
             let (mut any, mut tied) = (FALSE, above);
             for i in 0..n {
                 let wins = self.bdd.diff(d[i], tied);
                 any = self.bdd.or(any, wins);
                 tied = self.bdd.or(tied, e[i]);
             }
-            self.stats.ms[5] += t.elapsed().as_secs_f64() * 1e3;
+            self.enter(was);
             return any;
         }
         // Offers before the last that can deliver a candidate are compared from above
@@ -610,7 +629,9 @@ impl<'a> Ask<'a> {
             before.push(acc);
             if !lazy || i + 1 < last {
                 let o = self.offer(v, i, ge);
+                let was = self.enter(5);
                 acc = self.bdd.or(acc, o);
+                self.enter(was);
             }
         }
         let (mut after, mut acc) = (vec![FALSE; n], FALSE);
@@ -618,24 +639,26 @@ impl<'a> Ask<'a> {
             after[i] = acc;
             if !lazy || i > first {
                 let o = self.offer(v, i, gt);
+                let was = self.enter(5);
                 acc = self.bdd.or(acc, o);
+                self.enter(was);
             }
         }
-        let t = Instant::now();
+        let was = self.enter(5);
         let mut any = FALSE;
         for i in 0..n {
             let beaten = self.bdd.or(before[i], after[i]);
             let wins = self.bdd.diff(d[i], beaten);
             any = self.bdd.or(any, wins);
         }
-        self.stats.ms[5] += t.elapsed().as_secs_f64() * 1e3;
-        let t = Instant::now();
+        self.enter(was);
         if pin {
             return any;
         }
+        let was = self.enter(1);
         let ks = self.cube(block, self.key.clone().into_iter());
         let r = self.bdd.exists(any, ks);
-        self.stats.ms[1] += t.elapsed().as_secs_f64() * 1e3;
+        self.enter(was);
         r
     }
 
@@ -657,7 +680,7 @@ impl<'a> Ask<'a> {
             }
             any = self.join(q);
         }
-        let t = Instant::now();
+        let was = self.enter(2);
         let s = &self.net.schema;
         for c in self.read.clone() {
             let b = self.guess.iter().take(c + 1).filter(|g| g.is_some()).count() as u32;
@@ -666,7 +689,7 @@ impl<'a> Ask<'a> {
         }
         let h = route::admitted(&mut self.bdd, self.net, budget);
         let r = self.bdd.and(any, h);
-        self.stats.ms[2] += t.elapsed().as_secs_f64() * 1e3;
+        self.enter(was);
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
         self.stats.peak = self.bdd.peak;
@@ -743,14 +766,14 @@ impl Ask<'_> {
             self.stats.live = self.stats.live.max(at.iter().filter(|a| a.is_some()).count());
             self.stats.pred = self.stats.pred.max(route::graph(&self.bdd, p).len());
         }
-        let t = Instant::now();
+        let was = self.enter(2);
         for &c in &cuts {
             let gs = self.cube(at[c].unwrap(), 0..s.width as usize);
             p = self.bdd.exists(p, gs);
         }
         let h = route::admitted(&mut self.bdd, self.net, budget);
         let r = self.bdd.and(p, h);
-        self.stats.ms[2] += t.elapsed().as_secs_f64() * 1e3;
+        self.enter(was);
         self.stats.cut = cuts.len();
         self.stats.peak = self.bdd.peak;
         if q.no { self.bdd.diff(h, r) } else { r }
