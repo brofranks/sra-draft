@@ -84,6 +84,13 @@ pub struct Opts {
     /// answers are any small function that is right inside it. Every step is pointwise in
     /// the environment, so what an answer says outside the set never reaches inside.
     pub min: bool,
+    /// One key relation per router, "the router selects a route with key `k`", and its
+    /// selected attribute bits as functions of the environment, in place of a goal per
+    /// attribute case. Asking is a homomorphism, so a predicate at key `k` is its relation
+    /// between `k` and the attribute bits it reads, with the bits replaced by those
+    /// functions. A bit is the union over offers of where the offer wins and its route has
+    /// the bit, which is a preimage through the offer's transfer.
+    pub bits: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -141,6 +148,16 @@ pub struct Ask<'a> {
     base: u32,
     /// The environments answers must be right in.
     care: Node,
+    /// Under `bits`: the predicate of the one goal per router, and per goal the relation
+    /// in which each offer wins, the keys it was last answered at, and the attribute bits
+    /// asked of it with their answers.
+    keyp: Node,
+    wins: Vec<Vec<Node>>,
+    upto: Vec<Node>,
+    held: Vec<Vec<(usize, Node)>>,
+    /// The bits being answered for the first time, and those of them read meanwhile.
+    open: HashSet<(usize, usize)>,
+    leaked: HashSet<(usize, usize)>,
     /// Tabled goals, their current answers, the goals that read each, and those to redo.
     index: HashMap<(usize, Node), usize>,
     goals: Vec<(usize, Node)>,
@@ -169,7 +186,7 @@ impl<'a> Ask<'a> {
         let s = &net.schema;
         let mut bdd = Bdd::default();
         let x = route::vars(&mut bdd, s, 0);
-        let key = s.key.iter().flat_map(|&(f, _)| (0..s.widths[f]).map(move |i| s.bit(f, i))).collect();
+        let key: Vec<usize> = s.key.iter().flat_map(|&(f, _)| (0..s.widths[f]).map(move |i| s.bit(f, i))).collect();
         let out = net.edges.iter().map(|e| route::transfer(&mut Bdds(&mut bdd), s, &x, &e.cases)).collect();
         let h = if opts.care || opts.min { route::admitted(&mut bdd, net, budget) } else { TRUE };
         let born = net
@@ -207,7 +224,13 @@ impl<'a> Ask<'a> {
                 })
             })
             .collect();
-        Ask { bdd, net, opts, x, key, out, born, guess, care: h, read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+        let mut keyp = x[0];
+        for &i in &key {
+            let k = bdd.lit(ROUTE + BLOCKS * i as u32 + base, true);
+            let e = Bdds(&mut bdd).xnor(x[i], k);
+            keyp = bdd.and(keyp, e);
+        }
+        Ask { bdd, net, opts, x, key, out, born, guess, care: h, keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
     }
 
     /// Charges the time and nodes since the last call to the current phase and enters
@@ -341,8 +364,8 @@ impl<'a> Ask<'a> {
             }
             return self.subst(p, 0, &g);
         }
-        if self.opts.pin {
-            return self.pinned(v, p);
+        if self.opts.pin || self.opts.bits {
+            return self.selects(v, p);
         }
         // `p` implies its projection `rel` onto environment and parameters. A key block is
         // dropped when `p` is its projection without the block, joined with `rel`.
@@ -391,6 +414,9 @@ impl<'a> Ask<'a> {
                 self.goals.push((v, p));
                 self.value.push(FALSE);
                 self.keys.push(keys);
+                self.wins.push(Vec::new());
+                self.upto.push(FALSE);
+                self.held.push(Vec::new());
                 self.readers.push(Vec::new());
                 self.redo(g);
                 g
@@ -426,6 +452,156 @@ impl<'a> Ask<'a> {
         let w = self.bdd.exists(pairs, cube);
         self.widened.insert(keys, w);
         w
+    }
+
+    fn selects(&mut self, v: usize, p: Node) -> Node {
+        if self.opts.bits { self.joined(v, p) } else { self.pinned(v, p) }
+    }
+
+    /// Where `v` selects a route satisfying `p`, from its key relation and attribute bits.
+    fn joined(&mut self, v: usize, p: Node) -> Node {
+        let p = self.bdd.and(p, self.x[0]);
+        let used = self.blocks(p);
+        let block = (self.base + 1..BLOCKS - 2).find(|b| !used.contains(b)).expect("a free key block");
+        self.stats.keys += 1;
+        self.stats.live = self.stats.live.max(used.len() + 1);
+        let k = self.key(block);
+        let mut r = self.x.clone();
+        for &i in &self.key {
+            r[i] = k[i];
+        }
+        let q = self.subst(p, 0, &r);
+        let support = self.bdd.support(q);
+        let was = self.enter(7);
+        let keys = if self.opts.need {
+            let other: Vec<(u32, bool)> = support.iter().filter(|&&x| x < ROUTE || (x - ROUTE) % BLOCKS != block).map(|&x| (x, true)).collect();
+            let other = self.bdd.cube(&other);
+            let keys = self.bdd.exists(q, other);
+            let keys = self.rename(keys, &[block], &[self.base]);
+            self.widen(keys)
+        } else {
+            TRUE
+        };
+        self.enter(was);
+        let kp = self.keyp;
+        let held = self.table(v, kp, keys);
+        let held = self.rename(held, &[self.base], &[block]);
+        // Validity is part of the key relation.
+        let mut rec = self.x.clone();
+        rec[0] = TRUE;
+        for x in support {
+            if x > ROUTE && (x - ROUTE) % BLOCKS == 0 {
+                let j = ((x - ROUTE) / BLOCKS) as usize;
+                rec[j] = self.attr(v, j);
+            }
+        }
+        let rel = self.subst(q, 0, &rec);
+        let was = self.enter(5);
+        let ks = self.cube(block, self.key.clone().into_iter());
+        let r = self.bdd.and_exists(held, rel, ks);
+        self.enter(was);
+        r
+    }
+
+    /// Where `v` selects a route with attribute bit `j` set, in the environments in which
+    /// its key relation has been answered. The bit is answered when first asked and again
+    /// with every later answer of the router's goal.
+    fn attr(&mut self, v: usize, j: usize) -> Node {
+        let g = self.index[&(v, self.keyp)];
+        if let Some(&(_, a)) = self.held[g].iter().find(|b| b.0 == j) {
+            if self.open.contains(&(g, j)) {
+                self.leaked.insert((g, j));
+            }
+            return a;
+        }
+        self.open.insert((g, j));
+        // A bit that is asked again while it is being answered reads "nowhere", like a
+        // goal; the readers of the router's goal are then answered again.
+        let i = self.held[g].len();
+        self.held[g].push((j, FALSE));
+        self.stack.push(g);
+        let a = self.carried(v, g, j);
+        self.stack.pop();
+        let a = self.kept(a, FALSE);
+        self.held[g][i].1 = a;
+        if a != FALSE && self.leaked.remove(&(g, j)) {
+            for r in self.readers[g].clone() {
+                if self.queued.insert(r) {
+                    self.dirty.push_back(r);
+                }
+            }
+        }
+        self.open.remove(&(g, j));
+        a
+    }
+
+    /// The answer to keep when a goal's answer `old` is recomputed as `new`: `old` if they
+    /// agree where answers must be right.
+    fn kept(&mut self, new: Node, old: Node) -> Node {
+        if !self.opts.min || new == old {
+            return new;
+        }
+        let d = self.bdd.xor(new, old);
+        if self.bdd.and(d, self.care) == FALSE { old } else { self.bdd.simplify(new, self.care) }
+    }
+
+    /// The key relation of `v` at the keys it is asked about: an offer wins with key `k`
+    /// where it delivers `k`, no offer delivers a key above `k`, and no earlier offer
+    /// delivers `k`.
+    fn keyed(&mut self, v: usize) -> Node {
+        let g = *self.stack.last().unwrap();
+        let n = self.net.born[v].len() + self.net.into[v].len();
+        let s = &self.net.schema;
+        let asked = self.keys[g];
+        self.upto[g] = asked;
+        let exact = self.bdd.and(self.keyp, asked);
+        let e: Vec<Node> = (0..n).map(|i| self.offer(v, i, exact)).collect();
+        let was = self.enter(5);
+        // Each offer delivers one key per environment, and so does the best of them, while
+        // their union does not; so "some offer is above `k`" is joined offer by offer, and
+        // ties are decided among the offers that deliver the best key.
+        let (k, high) = (self.key(self.base), self.key(BLOCKS - 2));
+        let over = route::better(&mut Bdds(&mut self.bdd), s, &high, &k);
+        let hs = self.cube(BLOCKS - 2, self.key.clone().into_iter());
+        let mut above = FALSE;
+        for &o in &e {
+            let moved = self.rename(o, &[self.base], &[BLOCKS - 2]);
+            let a = self.bdd.and_exists(moved, over, hs);
+            above = self.bdd.or(above, a);
+        }
+        let (mut any, mut wins) = (FALSE, Vec::with_capacity(n));
+        for &o in &e {
+            let top = self.bdd.diff(o, above);
+            let w = self.bdd.diff(top, any);
+            any = self.bdd.or(any, w);
+            wins.push(w);
+        }
+        self.enter(was);
+        self.wins[g] = wins;
+        any
+    }
+
+    /// Attribute bit `j` of the route `v` selects: where an offer wins, at the keys the
+    /// key relation of goal `g` was answered at, and its route has the bit.
+    fn carried(&mut self, v: usize, g: usize, j: usize) -> Node {
+        let (wins, upto) = (self.wins[g].clone(), self.upto[g]);
+        let x = self.x.clone();
+        let at = self.subst(upto, self.base, &x);
+        let p = Bdds(&mut self.bdd).all([x[j], x[0], at]);
+        let ks = self.cube(self.base, self.key.clone().into_iter());
+        let mut any = FALSE;
+        for (i, &w) in wins.iter().enumerate() {
+            let w = self.bdd.exists(w, ks);
+            if w == FALSE {
+                continue;
+            }
+            let o = self.offer(v, i, p);
+            let was = self.enter(5);
+            let o = self.bdd.and(o, w);
+            any = self.bdd.or(any, o);
+            self.enter(was);
+        }
+        any
     }
 
     /// Where `v` selects a route satisfying `p`, from the tabled goals over one key: at a
@@ -487,14 +663,20 @@ impl<'a> Ask<'a> {
         }
         self.stack.push(g);
         self.stats.depth = self.stats.depth.max(self.stack.len());
-        let mut r = self.body(v, p);
-        self.stack.pop();
-        if self.opts.min {
-            // Answers that agree inside the care set are the same answer.
-            let d = self.bdd.xor(r, self.value[g]);
-            r = if self.bdd.and(d, self.care) == FALSE { self.value[g] } else { self.bdd.simplify(r, self.care) };
+        let mut r = if self.opts.bits { self.keyed(v) } else { self.body(v, p) };
+        // The attribute bits asked of the router so far follow its key relation.
+        let (mut moved, mut i) = (false, 0);
+        while i < self.held[g].len() {
+            let (j, old) = self.held[g][i];
+            let a = self.carried(v, g, j);
+            let a = self.kept(a, old);
+            moved |= a != old;
+            self.held[g][i].1 = a;
+            i += 1;
         }
-        if r != self.value[g] {
+        self.stack.pop();
+        r = self.kept(r, self.value[g]);
+        if r != self.value[g] || moved {
             self.value[g] = r;
             for i in 0..self.readers[g].len() {
                 let reader = self.readers[g][i];
@@ -821,7 +1003,7 @@ impl Ask<'_> {
                 let nb = a.not(b);
                 a.and(acc, nb)
             });
-            let (held, route) = if self.opts.pin {
+            let (held, route) = if self.opts.pin || self.opts.bits {
                 // Asking is a homomorphism, so equality with the record is asked bit by
                 // bit for the bits outside the key, and once for the key.
                 let x = self.x.clone();
@@ -830,17 +1012,17 @@ impl Ask<'_> {
                     let e = Bdds(&mut self.bdd).xnor(x[i], g[i]);
                     same = self.bdd.and(same, e);
                 }
-                let mut held = self.pinned(c, same);
+                let mut held = self.selects(c, same);
                 // A bit of the record that no goal reads is free, so it needs no equation.
                 let rest: Vec<usize> = (1..x.len()).filter(|i| !self.key.contains(i) && self.bits[c][*i]).collect();
                 for i in rest {
-                    let bit = self.pinned(c, x[i]);
+                    let bit = self.selects(c, x[i]);
                     let e = Bdds(&mut self.bdd).xnor(bit, g[i]);
                     held = self.bdd.and(held, e);
                 }
                 held = self.bdd.and(held, g[0]);
                 none = self.bdd.not(g[0]);
-                (held, self.pinned(c, x[0]))
+                (held, self.selects(c, x[0]))
             } else {
                 (self.body(c, eq), self.body(c, self.x[0]))
             };
