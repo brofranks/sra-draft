@@ -486,21 +486,45 @@ impl<'a> Ask<'a> {
         let kp = self.keyp;
         let held = self.table(v, kp, keys);
         let held = self.rename(held, &[self.base], &[block]);
-        // Validity is part of the key relation.
-        let mut rec = self.x.clone();
-        rec[0] = TRUE;
+        // Validity is part of the key relation. The attribute bits `q` reads split it
+        // into cases: a relation over the key, and where the route's bits select it.
+        let q = self.bdd.restrict(q, ROUTE, true);
+        let mut cases = vec![(q, TRUE)];
         for x in support {
-            if x > ROUTE && (x - ROUTE) % BLOCKS == 0 {
-                let j = ((x - ROUTE) / BLOCKS) as usize;
-                rec[j] = self.attr(v, j);
+            if x <= ROUTE || (x - ROUTE) % BLOCKS != 0 {
+                continue;
             }
+            let a = self.attr(v, ((x - ROUTE) / BLOCKS) as usize);
+            let was = self.enter(4);
+            let na = self.bdd.not(a);
+            let mut next: Vec<(Node, Node)> = Vec::new();
+            for &(f, c) in &cases {
+                for (value, lit) in [(false, na), (true, a)] {
+                    let g = self.bdd.restrict(f, x, value);
+                    let c = self.bdd.and(c, lit);
+                    if g == FALSE || c == FALSE {
+                        continue;
+                    }
+                    match next.iter_mut().find(|(h, _)| *h == g) {
+                        Some((_, d)) => *d = self.bdd.or(*d, c),
+                        None => next.push((g, c)),
+                    }
+                }
+            }
+            cases = next;
+            self.enter(was);
         }
-        let rel = self.subst(q, 0, &rec);
+        self.stats.terms = self.stats.terms.max(cases.len());
         let was = self.enter(5);
         let ks = self.cube(block, self.key.clone().into_iter());
-        let r = self.bdd.and_exists(held, rel, ks);
+        let mut any = FALSE;
+        for (rel, c) in cases {
+            let r = self.bdd.and_exists(held, rel, ks);
+            let r = self.bdd.and(r, c);
+            any = self.bdd.or(any, r);
+        }
         self.enter(was);
-        r
+        any
     }
 
     /// Where `v` selects a route with attribute bit `j` set, in the environments in which
@@ -541,8 +565,7 @@ impl<'a> Ask<'a> {
         if !self.opts.min || new == old {
             return new;
         }
-        let d = self.bdd.xor(new, old);
-        if self.bdd.and(d, self.care) == FALSE { old } else { self.bdd.simplify(new, self.care) }
+        if self.bdd.agree(new, old, self.care) { old } else { self.bdd.simplify(new, self.care) }
     }
 
     /// The key relation of `v` at the keys it is asked about: an offer wins with key `k`

@@ -67,6 +67,8 @@ enum Op {
     /// Conjunction with the variables of a cube quantified.
     Prod(Node),
     Simplify,
+    /// Agreement of two functions inside a care set.
+    Agree(Node),
 }
 
 /// The largest number of memo slots. A slot holds one result and is overwritten by the next
@@ -345,6 +347,30 @@ impl Bdd {
         };
         self.remember((Op::Simplify, f, care), n);
         n
+    }
+
+    /// Whether `a` and `b` agree wherever `care` holds; builds no node.
+    pub fn agree(&mut self, a: Node, b: Node, care: Node) -> bool {
+        if a == b || care == FALSE {
+            return true;
+        }
+        if a <= TRUE && b <= TRUE {
+            return false;
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        if let Some(n) = self.recall((Op::Agree(care), a, b)) {
+            return n == TRUE;
+        }
+        let v = self.var_of(a).min(self.var_of(b));
+        let same = if self.var_of(care) < v {
+            let (_, cl, ch) = self.nodes[care as usize];
+            self.agree(a, b, cl) && self.agree(a, b, ch)
+        } else {
+            let ((al, ah), (bl, bh), (cl, ch)) = (self.split(a, v), self.split(b, v), self.split(care, v));
+            self.agree(al, bl, cl) && self.agree(ah, bh, ch)
+        };
+        self.remember((Op::Agree(care), a, b), if same { TRUE } else { FALSE });
+        same
     }
 
     /// `exists vars. a and b` in one pass, without building the conjunction.

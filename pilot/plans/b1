@@ -1,0 +1,6 @@
+# Larger sizes for the kept mode, budget 1 and 2.
+gr 8 - 1 ask 4096
+gr 8 - 1 project 4096
+ft 2 - 1 ask 12 16
+ft 2 - 1 project 12 16
+gr 8 odd 1 ask 128
