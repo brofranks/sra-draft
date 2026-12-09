@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
 use crate::expr::{Expr, Store};
-use crate::net::{Cmp, Net, Query, Test, Upd, Val};
+use crate::net::{Case, Cmp, Net, Origin, Query, Schema, Test, Upd, Val};
 use crate::route::{self, Alg, BLOCKS, Bdds, Conc, Exprs, ROUTE};
 use crate::sat::{Cnf, SatTime};
 
@@ -89,20 +89,22 @@ pub struct Plan {
     pub cut: Vec<bool>,
     /// Routers in a group with a cycle through a non-worsening edge.
     pub unsure: Vec<bool>,
+    /// The field values the worsening checks range over ([`values`]), and each router's
+    /// strongly connected group.
+    pub vals: Vec<Option<Vec<u64>>>,
+    pub group: Vec<usize>,
 }
 
-/// The routes any router can hold, as a predicate over route block 0: every route takes
+/// Per field, the values it can hold in any route, when they are few: every route takes
 /// each field from an origin, a set constant, or the sender, so a field that is never added
 /// to, bit-updated, or bound to an environment bit only holds those constants.
-pub fn reach(bdd: &mut Bdd, net: &Net) -> Node {
+pub fn values(net: &Net) -> Vec<Option<Vec<u64>>> {
     let s = &net.schema;
-    let generic = route::vars(bdd, s, 0);
     let mut vals: Vec<Option<Vec<u64>>> = vec![Some(Vec::new()); s.names.len()];
     for o in &net.origins {
         for (f, v) in vals.iter_mut().enumerate() {
-            let bits = &o.bits[s.offs[f] as usize - 1..][..s.widths[f] as usize];
-            *v = v.take().filter(|_| bits.iter().all(|b| matches!(b, Val::Const(_)))).map(|mut v| {
-                v.push(bits.iter().enumerate().map(|(i, b)| (matches!(b, Val::Const(true)) as u64) << i).sum());
+            *v = v.take().zip(born(s, o, f)).map(|(mut v, c)| {
+                v.push(c);
                 v
             });
         }
@@ -113,6 +115,22 @@ pub fn reach(bdd: &mut Bdd, net: &Net) -> Node {
             Upd::Add(f, _) | Upd::Bit(f, ..) => vals[f] = None,
         }
     }
+    for v in vals.iter_mut().flatten() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    vals
+}
+
+/// The constant origin `o` gives field `f`, if it is one.
+fn born(s: &Schema, o: &Origin, f: usize) -> Option<u64> {
+    let bits = &o.bits[s.offs[f] as usize - 1..][..s.widths[f] as usize];
+    bits.iter().enumerate().map(|(i, b)| if let Val::Const(c) = b { Some((*c as u64) << i) } else { None }).sum()
+}
+
+/// The routes whose fields hold `vals`, as a predicate over route block 0.
+pub fn within(bdd: &mut Bdd, s: &Schema, vals: &[Option<Vec<u64>>]) -> Node {
+    let generic = route::vars(bdd, s, 0);
     let mut reach = TRUE;
     for (f, v) in vals.iter().enumerate() {
         let Some(v) = v else { continue };
@@ -127,24 +145,29 @@ pub fn reach(bdd: &mut Bdd, net: &Net) -> Node {
     reach
 }
 
+/// The routes any router can hold, as a predicate over route block 0.
+pub fn reach(bdd: &mut Bdd, net: &Net) -> Node {
+    within(bdd, &net.schema, &values(net))
+}
+
+/// Whether an edge with `cases` strictly worsens every route within `reach` it offers.
+fn worsens(bdd: &mut Bdd, s: &Schema, generic: &[Node], reach: Node, cases: &[Case]) -> bool {
+    let mut a = Bdds(bdd);
+    let out = route::transfer(&mut a, s, generic, cases);
+    let worse = route::better(&mut a, s, generic, &out);
+    let bad = a.0.diff(out[0], worse);
+    a.0.and(bad, reach) == FALSE
+}
+
 impl Plan {
     pub fn new(net: &Net) -> Self {
         let s = &net.schema;
         let mut bdd = Bdd::default();
         let generic = route::vars(&mut bdd, s, 0);
         // The check ranges over senders within the routes any router can hold.
-        let reach = reach(&mut bdd, net);
-        let worse = net
-            .edges
-            .iter()
-            .map(|e| {
-                let mut a = Bdds(&mut bdd);
-                let out = route::transfer(&mut a, s, &generic, &e.cases);
-                let worse = route::better(&mut a, s, &generic, &out);
-                let bad = a.0.diff(out[0], worse);
-                a.0.and(bad, reach) == FALSE
-            })
-            .collect::<Vec<_>>();
+        let vals = values(net);
+        let reach = within(&mut bdd, s, &vals);
+        let worse = net.edges.iter().map(|e| worsens(&mut bdd, s, &generic, reach, &e.cases)).collect::<Vec<_>>();
         let n = net.routers;
         let mut adj = vec![Vec::new(); n];
         for e in &net.edges {
@@ -201,7 +224,35 @@ impl Plan {
                 cut[e.src] = true;
             }
         }
-        Plan { worse, cut, unsure }
+        Plan { worse, cut, unsure, vals, group }
+    }
+
+    /// Whether the plan stands when the cases of `edges` and the `origins` of `net` are
+    /// replaced (each with its index), checked from the replacements alone: `kept` (the
+    /// worsening flags are updated), `routes` when a field can hold a value it could not,
+    /// which every worsening check ranged over, or `cut` when an edge inside a group stops
+    /// worsening. An edge that starts worsening leaves a cut too many, which stays exact.
+    pub fn patch(&mut self, net: &Net, edges: &[(usize, Vec<Case>)], origins: &[(usize, Origin)]) -> &'static str {
+        let s = &net.schema;
+        let known = |f: usize, c: Option<u64>| self.vals[f].as_ref().is_none_or(|v| c.is_some_and(|c| v.contains(&c)));
+        let born = origins.iter().all(|(_, o)| (0..s.names.len()).all(|f| known(f, born(s, o, f))));
+        let sets = edges.iter().flat_map(|(_, cases)| cases).flat_map(|c| c.action.iter().flatten()).all(|u| match *u {
+            Upd::Set(f, c) => known(f, Some(c)),
+            Upd::Add(f, _) | Upd::Bit(f, ..) => known(f, None),
+        });
+        if !born || !sets {
+            return "routes";
+        }
+        let mut bdd = Bdd::default();
+        let generic = route::vars(&mut bdd, s, 0);
+        let reach = within(&mut bdd, s, &self.vals);
+        let worse: Vec<bool> = edges.iter().map(|(_, cases)| worsens(&mut bdd, s, &generic, reach, cases)).collect();
+        let inside = |k: usize| self.group[net.edges[k].src] == self.group[net.edges[k].dst];
+        if edges.iter().zip(&worse).any(|(&(k, _), &w)| self.worse[k] && !w && inside(k)) {
+            return "cut";
+        }
+        edges.iter().zip(worse).for_each(|(&(k, _), w)| self.worse[k] = w);
+        "kept"
     }
 
     /// The routers query `q` needs: what it reads, every router that can lack a stable

@@ -27,11 +27,11 @@
 //! until none changes. That is iteration from "no routes", restricted to the goals the
 //! query reaches.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crate::bdd::{Bdd, FALSE, Node, TRUE};
-use crate::net::{Net, Query};
+use crate::net::{Case, Net, Origin, Query};
 use crate::rec::{self, Plan};
 use crate::route::{self, Alg, BLOCKS, Bdds, ROUTE};
 
@@ -149,10 +149,27 @@ pub struct Stats {
     pub made: [usize; 9],
 }
 
+/// Restrictions of residual records that hold in every stable state of every admitted
+/// environment of one network: per cut router the keys it can hold (values of the key
+/// fields in order), and per two cut routers the pairs of keys they can hold together
+/// (`None` for no route). They are part of a table's context: answers computed under
+/// them say nothing outside them, so a network they were not proved for needs a new
+/// table (`pilot/candidates.py` and `pilot/pairs.py` prove them by search).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lists {
+    pub keys: Option<BTreeMap<usize, Vec<Vec<u64>>>>,
+    pub pairs: BTreeMap<(usize, usize), Vec<[Option<Vec<u64>>; 2]>>,
+}
+
 pub struct Ask<'a> {
     pub bdd: Bdd,
+    /// The network the table was built from. A patch replaces offers in the table only,
+    /// so the cases and origins here are those of construction.
     net: &'a Net,
     opts: Opts,
+    budget: Option<usize>,
+    /// The restrictions installed.
+    pub lists: Lists,
     /// Block 0 as a record, and the record positions of the key bits.
     x: Vec<Node>,
     key: Vec<usize>,
@@ -167,19 +184,18 @@ pub struct Ask<'a> {
     marks: usize,
     /// The first block free for keys.
     base: u32,
-    /// The environments answers must be right in.
+    /// The environments answers must be right in, and the admitted environments that
+    /// answers are reported within: the assumptions, the failure budget, and, with
+    /// `HYBRID_CUBE` (literals `eN`, `!eN`), a cube of environments, as a part of a search
+    /// or a split would ask.
     care: Node,
-    /// With `HYBRID_CUBE` (literals `eN`, `!eN`), the environments asked about: answers
-    /// are computed within the cube only, as a part of a search or a split would ask.
-    cube: Node,
+    admit: Node,
     /// Under `reach`, per residual record, that it is a route some router can hold, and
     /// the care set per set of residual records a function mentions.
     reached: Vec<Node>,
     cares: HashMap<Vec<u32>, Node>,
     /// Per two residual records (their blocks), the pairs of keys they can hold together.
     pairs: Vec<(u32, u32, Node)>,
-    /// The routes any router can hold, over block 0, that `reached` was built from.
-    routes: Node,
     /// Under `bits`: the predicate of the one goal per router, and per goal the relation
     /// in which each offer wins, the keys it was last answered at, and the attribute bits
     /// asked of it with their answers.
@@ -197,7 +213,20 @@ pub struct Ask<'a> {
     /// Per goal, the keys (over block `base`) it is asked about.
     keys: Vec<Node>,
     readers: Vec<Vec<usize>>,
+    /// Per router, its goals.
+    at: Vec<Vec<usize>>,
+    /// Per cut router, the equation of its residual record with its selected route, while
+    /// the answers it was built from stand; and the projections of the joins made so far.
+    agree: HashMap<usize, Node>,
+    projected: HashMap<Vec<Node>, Node>,
     dirty: std::collections::VecDeque<usize>,
+    /// Under `HYBRID_FINE`, a measurement of a finer cutoff: per goal and reader the keys
+    /// the reader asked, per queued goal whether a change it was queued for met those
+    /// keys, and the counts of goals answered again although no change met them, split by
+    /// whether the answer stayed.
+    asked: Option<HashMap<(usize, usize), Node>>,
+    touch: HashMap<usize, bool>,
+    pub fine: [usize; 2],
     queued: HashSet<usize>,
     /// The goals being answered, innermost last.
     stack: Vec<usize>,
@@ -226,8 +255,9 @@ impl<'a> Ask<'a> {
         let out = net.edges.iter().map(|e| route::transfer(&mut Bdds(&mut bdd), s, &x, &e.cases)).collect();
         let lits: Vec<(u32, bool)> = std::env::var("HYBRID_CUBE").unwrap_or_default().split_whitespace().map(|l| l.strip_prefix('!').map_or((l, true), |r| (r, false))).map(|(l, b)| (route::level(l[1..].parse().expect("environment bit")), b)).collect();
         let cube = bdd.cube(&lits);
-        let h = if opts.care || opts.min { route::admitted(&mut bdd, net, budget) } else { TRUE };
-        let h = bdd.and(h, cube);
+        let admit = route::admitted(&mut bdd, net, budget);
+        let admit = bdd.and(admit, cube);
+        let h = if opts.care || opts.min { admit } else { cube };
         let born = net
             .origins
             .iter()
@@ -279,7 +309,8 @@ impl<'a> Ask<'a> {
             let e = Bdds(&mut bdd).xnor(x[i], k);
             keyp = bdd.and(keyp, e);
         }
-        Ask { bdd, net, opts, x, key, out, born, guess, care: h, cube, reached, cares: HashMap::new(), pairs: Vec::new(), routes, keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read: Vec::new(), bits: vec![vec![false; s.width as usize]; net.routers], marks: 0, base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), dirty: Default::default(), queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
+        let read = (0..net.routers).filter(|&v| guess[v].is_some()).collect();
+        Ask { bdd, net, opts, budget, lists: Lists::default(), x, key, out, born, guess, care: h, admit, reached, cares: HashMap::new(), pairs: Vec::new(), keyp, wins: Vec::new(), upto: Vec::new(), held: Vec::new(), open: HashSet::new(), leaked: HashSet::new(), read, bits: vec![vec![false; s.width as usize]; net.routers], marks: 0, base, index: HashMap::new(), goals: Vec::new(), value: Vec::new(), keys: Vec::new(), readers: Vec::new(), at: vec![Vec::new(); net.routers], agree: HashMap::new(), projected: HashMap::new(), dirty: Default::default(), asked: std::env::var("HYBRID_FINE").is_ok().then(HashMap::new), touch: HashMap::new(), fine: [0; 2], queued: HashSet::new(), stack: Vec::new(), closed: HashMap::new(), renamed: HashMap::new(), pulled: HashMap::new(), widened: HashMap::new(), trace: std::env::var("HYBRID_TRACE").is_ok(), phase: 8, since: Instant::now(), nodes: 0, stats: Stats::default() }
     }
 
     /// Charges the time and nodes since the last call to the current phase and enters
@@ -409,8 +440,11 @@ impl<'a> Ask<'a> {
             for x in self.bdd.support(p) {
                 if x >= ROUTE && (x - ROUTE) % BLOCKS == 0 {
                     let i = ((x - ROUTE) / BLOCKS) as usize;
-                    self.marks += !self.bits[v][i] as usize;
-                    self.bits[v][i] = true;
+                    if !self.bits[v][i] {
+                        self.marks += 1;
+                        self.bits[v][i] = true;
+                        self.agree.remove(&v);
+                    }
                 }
             }
             return self.subst(p, 0, &g);
@@ -474,6 +508,7 @@ impl<'a> Ask<'a> {
                 self.upto.push(FALSE);
                 self.held.push(Vec::new());
                 self.readers.push(Vec::new());
+                self.at[v].push(g);
                 self.redo(g);
                 g
             }
@@ -481,6 +516,10 @@ impl<'a> Ask<'a> {
         if let Some(&top) = self.stack.last() {
             if !self.readers[g].contains(&top) {
                 self.readers[g].push(top);
+            }
+            if let Some(asked) = &mut self.asked {
+                let all = asked.entry((g, top)).or_insert(FALSE);
+                *all = self.bdd.or(*all, keys);
             }
         }
         self.value[g]
@@ -906,9 +945,16 @@ impl<'a> Ask<'a> {
             self.stats.same += 1;
         }
         if r != self.value[g] || moved {
+            let delta = if self.asked.is_some() { self.bdd.xor(r, self.value[g]) } else { FALSE };
             self.value[g] = r;
+            self.agree.remove(&v);
             for i in 0..self.readers[g].len() {
                 let reader = self.readers[g][i];
+                if let Some(asked) = &self.asked {
+                    let keys = asked.get(&(g, reader)).copied().unwrap_or(TRUE);
+                    let met = moved || self.bdd.and(delta, keys) != FALSE;
+                    *self.touch.entry(reader).or_insert(false) |= met;
+                }
                 if self.queued.insert(reader) {
                     self.dirty.push_back(reader);
                 }
@@ -921,7 +967,11 @@ impl<'a> Ask<'a> {
         let mut n = 0;
         while let Some(g) = self.dirty.pop_front() {
             self.queued.remove(&g);
+            let same = self.stats.same;
             self.redo(g);
+            if self.touch.remove(&g) == Some(false) {
+                self.fine[(self.stats.same == same) as usize] += 1;
+            }
             n += 1;
             self.stats.redo += 1;
         }
@@ -1092,10 +1142,13 @@ impl<'a> Ask<'a> {
     /// without one).
     /// The query factor and the agreement and reach factors with every residual record
     /// eliminated, within the admitted environments.
-    fn project(&mut self, any: Vec<Node>, budget: Option<usize>) -> Node {
+    fn project(&mut self, any: Vec<Node>) -> Node {
+        if let Some(&r) = self.projected.get(&any) {
+            return r;
+        }
         let was = self.enter(2);
         let s = &self.net.schema;
-        let mut factors = any;
+        let mut factors = any.clone();
         factors.extend(self.reached.clone());
         factors.extend(self.pairs.iter().map(|p| p.2));
         if !self.opts.bucket {
@@ -1122,10 +1175,9 @@ impl<'a> Ask<'a> {
             rest.push(self.bdd.exists(f, gs));
             factors = rest;
         }
-        let h = route::admitted(&mut self.bdd, self.net, budget);
-        let h = self.bdd.and(h, self.cube);
-        let r = factors.iter().fold(h, |f, &g| self.bdd.and(f, g));
+        let r = factors.iter().fold(self.admit, |f, &g| self.bdd.and(f, g));
         self.enter(was);
+        self.projected.insert(any, r);
         r
     }
 
@@ -1134,63 +1186,81 @@ impl<'a> Ask<'a> {
         self.goals.len()
     }
 
-    /// Replaces the network by `net`, an edit of it with the same routers, schema,
-    /// environment, and origins and edges in the same order (a removed edge is an edge
-    /// without cases), and answers again the goals the edit reaches. Returns how many
-    /// origins and edges differ and what became of the table: `kept`, or rebuilt because
-    /// the `cut` or the possible `routes` changed.
+    /// Replaces the cases of `edges` and the `origins` (each with its index in the network)
+    /// and answers again the goals the replacement reaches; the routers, the schema, the
+    /// environment, and the endpoints stay as they are.
     ///
     /// The goals around a cycle of worsening edges have one fixpoint, because an answer at
     /// a key reads only answers at better keys. So answering again from the previous
-    /// answers ends in the answers of a fresh table. The table is rebuilt when the cut
-    /// changes, and when a residual record can hold a route it could not before, about
-    /// which answers simplified within the previous routes say nothing.
-    pub fn edit(&mut self, net: &'a Net, plan: &Plan, budget: Option<usize>) -> (usize, &'static str) {
-        assert!(self.opts.bits, "an edit keeps the one goal per router of `bits`");
-        let old = self.net;
-        let shape = |n: &'a Net| (n.routers, n.env, &n.schema, &n.assume, &n.fail, &n.born, &n.into);
-        assert!(shape(old) == shape(net), "an edit keeps the network's shape");
-        let edges: Vec<usize> = (0..net.edges.len()).filter(|&k| old.edges[k].cases != net.edges[k].cases).collect();
-        let origins: Vec<usize> = (0..net.origins.len()).filter(|&o| old.origins[o] != net.origins[o]).collect();
-        let changed = edges.len() + origins.len();
-        let cut: Vec<bool> = self.guess.iter().map(|g| g.is_some()).collect();
-        let routes = if self.opts.reach { rec::reach(&mut self.bdd, net) } else { TRUE };
-        let grown = !self.reached.is_empty() && self.bdd.diff(routes, self.routes) != FALSE;
-        if cut != plan.cut || grown {
-            let bdd = std::mem::take(&mut self.bdd);
-            *self = Self::over(bdd, net, plan, self.opts, budget);
-            return (changed, if grown { "routes" } else { "cut" });
-        }
-        self.net = net;
+    /// answers ends in the answers of a fresh table. That needs the plan the table was
+    /// built with to stand for the patched network ([`Plan::patch`] says whether it does)
+    /// and the installed [`Lists`] to hold in it. Otherwise the table is rebuilt.
+    pub fn patch(&mut self, edges: &[(usize, Vec<Case>)], origins: &[(usize, Origin)]) {
+        assert!(self.opts.bits && !self.opts.narrow && !self.opts.joint, "a patch keeps the one goal per router of `bits`");
         self.enter(8);
-        let s = &net.schema;
-        let mut touched = vec![false; net.routers];
-        for &k in &edges {
-            self.out[k] = route::transfer(&mut Bdds(&mut self.bdd), s, &self.x, &net.edges[k].cases);
-            touched[net.edges[k].dst] = true;
+        let s = &self.net.schema;
+        let mut seeds = Vec::new();
+        for (k, cases) in edges {
+            self.out[*k] = route::transfer(&mut Bdds(&mut self.bdd), s, &self.x, cases);
+            seeds.push(self.net.edges[*k].dst);
         }
-        for &o in &origins {
-            let mut r = route::origin(&mut Bdds(&mut self.bdd), s, &net.origins[o]);
+        for (o, origin) in origins {
+            assert!(origin.router == self.net.origins[*o].router, "a patch keeps an origin at its router");
+            let mut r = route::origin(&mut Bdds(&mut self.bdd), s, origin);
             for b in r.iter_mut() {
                 *b = if self.opts.min { self.bdd.simplify(*b, self.care) } else { self.bdd.and(*b, self.care) };
             }
-            self.born[o] = r;
-            touched[net.origins[o].router] = true;
+            self.born[*o] = r;
+            seeds.push(origin.router);
         }
-        for g in 0..self.goals.len() {
-            if touched[self.goals[g].0] && self.queued.insert(g) {
-                self.dirty.push_back(g);
+        for v in seeds {
+            for i in 0..self.at[v].len() {
+                let g = self.at[v][i];
+                if self.queued.insert(g) {
+                    self.dirty.push_back(g);
+                }
             }
         }
         self.settle();
-        (changed, "kept")
+    }
+
+    /// Replaces the table by an empty one for `net` under `lists`, over the same store
+    /// (whose nodes stay valid) and the same admitted environments.
+    pub fn rebuild(&mut self, net: &'a Net, plan: &Plan, lists: Lists) {
+        let bdd = std::mem::take(&mut self.bdd);
+        *self = Self::over(bdd, net, plan, self.opts, self.budget);
+        self.restrict(lists);
+    }
+
+    /// The number of residual records.
+    pub fn cuts(&self) -> usize {
+        self.read.len()
+    }
+
+    /// Installs `lists`, which must hold in every stable state of every admitted
+    /// environment of the table's network. With key lists, a cut router without one holds
+    /// no route.
+    pub fn restrict(&mut self, lists: Lists) {
+        assert!(self.lists == Lists::default(), "restrictions are installed once per table");
+        if let Some(keys) = &lists.keys {
+            for v in self.read.clone() {
+                self.candidates(v, keys.get(&v).map_or(&[][..], |k| &k[..]));
+            }
+            assert!(keys.keys().all(|&v| self.guess[v].is_some()), "key lists name cut routers");
+        }
+        for (&(v, w), list) in &lists.pairs {
+            self.pairs(v, w, list);
+        }
+        self.cares.clear();
+        self.lists = lists;
     }
 
     /// Restricts cut router `v`'s residual record to no route or one of `keys` (values of
     /// the key fields in order). Exact when every stable state of every admitted
     /// environment keeps `v` inside the list (`pilot/candidates.py` proves it by search).
-    pub fn candidates(&mut self, v: usize, keys: &[Vec<u64>]) {
+    fn candidates(&mut self, v: usize, keys: &[Vec<u64>]) {
         assert!(self.opts.reach, "candidate keys refine the `reach` factors");
+        assert!(keys.iter().all(|k| k.len() == self.net.schema.key.len()), "a key has a value per key field");
         let b = self.guess[..v].iter().flatten().count();
         let s = &self.net.schema;
         let r = route::vars(&mut self.bdd, s, b as u32 + 1);
@@ -1209,8 +1279,10 @@ impl<'a> Ask<'a> {
     /// Restricts cut routers `v` and `w`'s residual records to the pairs `list` of keys
     /// (`None` for no route). Exact when every stable state of every admitted environment
     /// keeps the two inside the list (`pilot/pairs.py` proves it by search).
-    pub fn pairs(&mut self, v: usize, w: usize, list: &[[Option<Vec<u64>>; 2]]) {
+    fn pairs(&mut self, v: usize, w: usize, list: &[[Option<Vec<u64>>; 2]]) {
         assert!(self.opts.reach, "key pairs refine the `reach` factors");
+        assert!(self.guess[v].is_some() && self.guess[w].is_some(), "key pairs name cut routers");
+        assert!(list.iter().flatten().flatten().all(|k| k.len() == self.net.schema.key.len()), "a key has a value per key field");
         let s = &self.net.schema;
         let blocks = [v, w].map(|v| self.guess[..v].iter().flatten().count() as u32 + 1);
         let mut any = FALSE;
@@ -1233,7 +1305,9 @@ impl<'a> Ask<'a> {
         self.pairs.push((blocks[0], blocks[1], any));
     }
 
-    pub fn query(&mut self, q: &Query, budget: Option<usize>) -> Node {
+    /// The admitted environments with a stable state satisfying `q` (for `no` queries,
+    /// those without one).
+    pub fn query(&mut self, q: &Query) -> Node {
         if self.opts.narrow {
             self.narrow();
         }
@@ -1252,9 +1326,8 @@ impl<'a> Ask<'a> {
             }
             any = self.join(q);
         }
-        let r = self.project(any, budget);
-        let h = route::admitted(&mut self.bdd, self.net, budget);
-        let h = self.bdd.and(h, self.cube);
+        let r = self.project(any.clone());
+        let h = self.admit;
         self.stats.cut = self.read.len();
         self.stats.goals = self.goals.len();
         self.stats.peak = self.bdd.peak;
@@ -1394,10 +1467,17 @@ impl<'a> Ask<'a> {
             }
             let sizes: usize = self.value.iter().map(|&f| route::graph(&self.bdd, f).len()).sum();
             eprintln!("trace tight again ms={} made={} answers={sizes} goals={}", t.elapsed().as_millis(), self.bdd.size() - made, self.goals.len());
-            let second = self.project(any, budget);
+            self.projected.clear();
+            let second = self.project(any);
             eprintln!("trace tight same={} ms={}", second == r, t.elapsed().as_millis());
         }
+        if q.no { self.bdd.diff(h, r) } else { r }
+    }
+
+    /// Fills the statistics of asked keys and answer sizes over all goals.
+    pub fn sizes(&mut self) {
         let all = (self.key.len() as f64).exp2();
+        (self.stats.asked, self.stats.asked_sum, self.stats.answer, self.stats.answer_sum) = (0.0, 0.0, 0, 0);
         for g in 0..self.goals.len() {
             let k = self.bdd.density(self.keys[g]) * all;
             let n = route::graph(&self.bdd, self.value[g]).len();
@@ -1406,7 +1486,6 @@ impl<'a> Ask<'a> {
             self.stats.answer = self.stats.answer.max(n);
             self.stats.answer_sum += n;
         }
-        if q.no { self.bdd.diff(h, r) } else { r }
     }
 }
 
@@ -1415,7 +1494,7 @@ impl Ask<'_> {
     /// precondition: the query as one predicate over route blocks, one per router it reads,
     /// and the selection equation of every cut router; routers are replaced by their
     /// selection functions, sinks first, until only environment and residual blocks remain.
-    pub fn joint(&mut self, q: &Query, budget: Option<usize>) -> Node {
+    pub fn joint(&mut self, q: &Query) -> Node {
         let n = self.net.routers;
         let mut at: Vec<Option<u32>> = vec![None; n];
         let mut b = 0;
@@ -1475,12 +1554,11 @@ impl Ask<'_> {
             let gs = self.cube(at[c].unwrap(), 0..s.width as usize);
             p = self.bdd.exists(p, gs);
         }
-        let h = route::admitted(&mut self.bdd, self.net, budget);
-        let r = self.bdd.and(p, h);
+        let r = self.bdd.and(p, self.admit);
         self.enter(was);
         self.stats.cut = cuts.len();
         self.stats.peak = self.bdd.peak;
-        if q.no { self.bdd.diff(h, r) } else { r }
+        if q.no { self.bdd.diff(self.admit, r) } else { r }
     }
 
     /// The query over the current answers, joined with the selection equation of every
@@ -1501,9 +1579,12 @@ impl Ask<'_> {
         // Every residual record must be its router's selected route, whether or not the
         // query reads it: an environment in which some part of the network has no stable
         // state has no stable state at all.
-        self.read = (0..self.net.routers).filter(|&v| self.guess[v].is_some()).collect();
         let mut factors = vec![any];
         for c in self.read.clone() {
+            if let Some(&f) = self.agree.get(&c) {
+                factors.push(f);
+                continue;
+            }
             let g = self.guess[c].clone().unwrap();
             let mut a = Bdds(&mut self.bdd);
             let eq = route::eq(&mut a, &self.x, &g);
@@ -1536,6 +1617,7 @@ impl Ask<'_> {
             };
             let empty = self.bdd.diff(none, route);
             let agree = self.bdd.or(held, empty);
+            self.agree.insert(c, agree);
             factors.push(agree);
         }
         factors

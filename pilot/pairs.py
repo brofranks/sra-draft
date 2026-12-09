@@ -8,8 +8,11 @@ witness is added. The last round is `unsat`, which proves that every stable stat
 two cut routers inside their list, so `ask` may restrict two residual records jointly
 (`HYBRID_PAIRS`) exactly.
 
-  pairs.py SPEC BUDGET KEYS OUT    writes `v w : key... ; key...` lines (`-` for no route);
-                                   prints rounds, pairs listed over pairs the lists allow
+  pairs.py SPEC BUDGET KEYS OUT [--from OLD]
+
+writes `v w : key... ; key...` lines (`-` for no route) and prints rounds and pairs listed
+over pairs the key lists allow. `--from OLD` starts from the pairs of file OLD that the
+key lists still allow.
 """
 import os, subprocess, sys, tempfile, time
 
@@ -23,6 +26,11 @@ for l in open(listed):
 cuts = sorted(keys, key=int)
 duos = [(v, w) for i, v in enumerate(cuts) for w in cuts[i + 1:]]
 seen = {d: set() for d in duos}
+read = lambda k: tuple(map(int, k.split())) if k.strip() != '-' else None
+for l in open(sys.argv[sys.argv.index('--from') + 1]) if '--from' in sys.argv else []:
+    (v, w), (a, b) = l.split(' : ')[0].split(), map(read, l.split(' : ')[1].split(';'))
+    if (v, w) in seen and a in keys[v] and b in keys[w]:
+        seen[(v, w)].add((a, b))
 holds = lambda c, k: f'{c}{{' + ','.join(f'{n}={x}' for n, x in zip(names, k)) + '}'
 rounds, t = 0, time.time()
 fd, path = tempfile.mkstemp(suffix='.rec')

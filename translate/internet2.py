@@ -20,6 +20,7 @@ provenance query per egress and actor (the egress exports a route learned from t
 and one no-route query per egress (its source router selects no route).
 """
 
+import os
 import sys
 from itertools import combinations
 from dataclasses import replace
@@ -31,7 +32,8 @@ from symbolic_bgp.model import (
     ExternalIngressInput, Ingress, OriginType, Route, _apply_policy, compile_network,
 )
 
-BASE = Path(
+# `HYBRID_I2_BASE` names another snapshot of the same layout, such as an edited copy.
+BASE = Path(os.environ.get("HYBRID_I2_BASE") or
     "/repos/workspaces/symrib/experiments/change-zone/artifacts/cohorts/"
     "native-re1-current-20260724-r2/inputs/baseline"
 )

@@ -7,7 +7,11 @@ route whose key is not yet listed; the witness's keys are added. The last round 
 which proves that every stable state of every admitted environment keeps every cut router
 inside its list, so `ask` may restrict residual records to it (`HYBRID_KEYS`) exactly.
 
-  candidates.py SPEC BUDGET OUT     writes `router key...` lines; prints rounds and seconds
+  candidates.py SPEC BUDGET OUT [--from OLD]    writes `router key...` lines; prints
+                                                rounds and seconds
+
+`--from OLD` starts from the lists of file OLD (of an earlier network, say): if they are
+still complete, the proof is the one `unsat` round after the round that finds the cuts.
 """
 import os, subprocess, sys, tempfile, time
 
@@ -17,6 +21,7 @@ base = [l for l in open(spec) if not l.startswith('query')]
 fields = next(l.split()[1:] for l in base if l.startswith('key'))
 names = [f[1:] for f in fields]
 keys, cuts, rounds, t = {}, None, 0, time.time()
+old = [l.split() for l in open(sys.argv[sys.argv.index('--from') + 1])] if '--from' in sys.argv else []
 fd, path = tempfile.mkstemp(suffix='.rec')
 os.close(fd)
 while True:
@@ -35,7 +40,7 @@ while True:
     lines = r.stdout.splitlines()
     if cuts is None:
         cuts = next(l.split()[2:] for l in lines if l.startswith('# cuts'))
-        keys = {c: set() for c in cuts}
+        keys = {c: {tuple(map(int, w[1:])) for w in old if w[0] == c} for c in cuts}
     found = [l.split('\t') for l in lines if l.startswith('key\t')]
     for _, c, k in found:
         if k != 'none':

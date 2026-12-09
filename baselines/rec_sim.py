@@ -155,4 +155,5 @@ def main():
         print(f'{name}\t{"no" if no else "some"}\tproject\t{"sat" if r else "unsat"}\t{len(r)}\t{fnv(r):016x}\t{ms:.1f}', flush=True)
 
 
-main()
+if __name__ == '__main__':
+    main()

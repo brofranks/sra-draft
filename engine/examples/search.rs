@@ -61,7 +61,7 @@ fn main() {
             use hybrid_search::ask::{Ask, Opts};
             let opts = Opts { bits: true, min: true, mid: true, need: true, prod: true, reach: true, bucket: true, ..Opts::default() };
             let mut a = Ask::new(&net, &plan, opts, budget);
-            let set = a.query(q, budget);
+            let set = a.query(q);
             if let Some(cube) = a.bdd.witness(set) {
                 let mut env = vec![false; net.env as usize];
                 cube.into_iter().for_each(|(x, b)| env[x as usize] = b);

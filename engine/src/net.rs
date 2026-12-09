@@ -208,6 +208,44 @@ impl Net {
 
     pub fn parse(text: &str) -> Net {
         let mut net = Net::default();
+        net.read(text);
+        net.born = vec![Vec::new(); net.routers];
+        net.into = vec![Vec::new(); net.routers];
+        net.out = vec![Vec::new(); net.routers];
+        net.origins.iter().enumerate().for_each(|(k, o)| net.born[o.router].push(k));
+        for (k, e) in net.edges.iter().enumerate() {
+            net.into[e.dst].push(k);
+            net.out[e.src].push(k);
+        }
+        net
+    }
+
+    /// The origins and edges of `text` (`origin`, `edge`, and `case` lines) read against
+    /// this network's schema, routers, and environment, in the order written.
+    pub fn fragment(&self, text: &str) -> (Vec<Origin>, Vec<Edge>) {
+        let mut net = Net { env: self.env, routers: self.routers, schema: self.schema.clone(), ..Net::default() };
+        net.read(text);
+        (net.origins, net.edges)
+    }
+
+    /// The edges whose cases and the origins that differ in `next`, each with its index.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `next` has this network's routers, environment, schema, assumptions,
+    /// and failure bits, and its origins and edges at the same routers in the same order.
+    pub fn diff(&self, next: &Net) -> (Vec<(usize, Vec<Case>)>, Vec<(usize, Origin)>) {
+        let frame = |n: &Net| (n.routers, n.env, n.schema.clone(), n.assume.clone(), n.fail.clone());
+        assert!(frame(self) == frame(next), "an edit keeps the routers, environment, schema, assumptions, and failure bits");
+        let ends = |n: &Net| (n.origins.iter().map(|o| o.router).collect::<Vec<_>>(), n.edges.iter().map(|e| (e.src, e.dst)).collect::<Vec<_>>());
+        assert!(ends(self) == ends(next), "an edit keeps every origin's router and every edge's endpoints");
+        let edges = self.edges.iter().zip(&next.edges).enumerate().filter(|(_, (a, b))| a.cases != b.cases).map(|(k, (_, b))| (k, b.cases.clone())).collect();
+        let origins = self.origins.iter().zip(&next.origins).enumerate().filter(|(_, (a, b))| a != b).map(|(o, (_, b))| (o, b.clone())).collect();
+        (edges, origins)
+    }
+
+    fn read(&mut self, text: &str) {
+        let net = self;
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap().trim();
             let Some((head, rest)) = line.split_once(char::is_whitespace).or((!line.is_empty()).then_some((line, ""))) else {
@@ -339,15 +377,6 @@ impl Net {
                 _ => panic!("{}", ctx("unknown item")),
             }
         }
-        net.born = vec![Vec::new(); net.routers];
-        net.into = vec![Vec::new(); net.routers];
-        net.out = vec![Vec::new(); net.routers];
-        net.origins.iter().enumerate().for_each(|(k, o)| net.born[o.router].push(k));
-        for (k, e) in net.edges.iter().enumerate() {
-            net.into[e.dst].push(k);
-            net.out[e.src].push(k);
-        }
-        net
     }
 
     /// The offers of router `v`: its origins, then its incoming edges.
